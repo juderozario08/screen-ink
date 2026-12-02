@@ -7,9 +7,15 @@
 
 #include <SDL3/SDL.h>
 
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <queue>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 @interface ScreenInkStreamOutput : NSObject <SCStreamOutput>
 @property (nonatomic, assign) std::mutex* frameMutex;
@@ -56,6 +62,15 @@ namespace screen_ink {
 
 namespace {
 
+// Per-user socket ($TMPDIR is private to the user on macOS) for CLI commands
+// such as --quit from the hotkey daemon.
+std::string ipc_socket_path() {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string dir = (tmp && tmp[0]) ? tmp : "/tmp/";
+    if (dir.back() != '/') dir += '/';
+    return dir + "screen-ink.sock";
+}
+
 NSWindow* resolve_ns_window(void* native_handle) {
     if (!native_handle) {
         return nil;
@@ -73,8 +88,16 @@ NSWindow* resolve_ns_window(void* native_handle) {
 
 class MacPlatform final : public IPlatform {
 public:
+    // Created before SDL starts (and activates this app), so this is the app
+    // the user was in when screen-ink was started.
+    MacPlatform() { remember_frontmost_app(); }
+
     ~MacPlatform() override {
         stop_live_capture();
+        if (ipc_fd_ >= 0) {
+            ::close(ipc_fd_);
+            ::unlink(ipc_socket_path().c_str());
+        }
         if (event_tap_) {
             CGEventTapEnable(event_tap_, false);
             CFRelease(event_tap_);
@@ -95,12 +118,37 @@ public:
             NSWindowCollectionBehaviorFullScreenAuxiliary];
     }
 
+    // SDL re-evaluates ignoresMouseEvents on every mouse move over a transparent
+    // window (from its window shape), so setting the flag alone is undone at once.
+    // A fully transparent shape makes SDL keep ignoring mouse input everywhere.
     void set_click_through(void* native_handle, bool enabled) override {
+        auto* sdl_win = static_cast<SDL_Window*>(native_handle);
         NSWindow* nsWindow = resolve_ns_window(native_handle);
-        if (!nsWindow) {
+        if (!sdl_win || !nsWindow) {
             return;
         }
+        if (enabled) {
+            if (SDL_Surface* clear = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_ARGB8888)) {
+                SDL_ClearSurface(clear, 0.0f, 0.0f, 0.0f, 0.0f);
+                SDL_SetWindowShape(sdl_win, clear);
+                SDL_DestroySurface(clear);
+            }
+        } else {
+            SDL_SetWindowShape(sdl_win, nullptr);
+            remember_frontmost_app();
+        }
         [nsWindow setIgnoresMouseEvents:enabled];
+    }
+
+    void yield_focus() override {
+        if (![NSApp isActive]) {
+            return;
+        }
+        if (previous_app_ && !previous_app_.terminated) {
+            [previous_app_ activateWithOptions:0];
+        } else {
+            [NSApp deactivate];
+        }
     }
 
     bool register_hotkeys() override {
@@ -125,7 +173,65 @@ public:
         return true;
     }
 
+    bool start_ipc_server() override {
+        if (ipc_fd_ >= 0) {
+            return true;
+        }
+        const std::string path = ipc_socket_path();
+        sockaddr_un addr{};
+        if (path.size() >= sizeof(addr.sun_path)) {
+            return false;
+        }
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        ::unlink(path.c_str());
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || ::listen(fd, 8) < 0) {
+            ::close(fd);
+            return false;
+        }
+        ipc_fd_ = fd;
+        return true;
+    }
+
+    bool send_cli_command(const std::string& command) override {
+        const std::string path = ipc_socket_path();
+        sockaddr_un addr{};
+        if (path.size() >= sizeof(addr.sun_path)) {
+            return false;
+        }
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        bool ok = false;
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            ok = ::write(fd, command.data(), command.size()) > 0;
+        }
+        ::close(fd);
+        return ok;
+    }
+
     HotkeyAction poll_hotkey() override {
+        if (ipc_fd_ >= 0) {
+            const int client = ::accept(ipc_fd_, nullptr, nullptr);
+            if (client >= 0) {
+                char buf[128]{};
+                const ssize_t n = ::read(client, buf, sizeof(buf) - 1);
+                ::close(client);
+                const std::string cmd = n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : "";
+                if (cmd.find("--quit") != std::string::npos) return HotkeyAction::QUIT;
+                if (cmd.find("--zoom") != std::string::npos) return HotkeyAction::TOGGLE_ZOOM;
+                if (cmd.find("--toggle") != std::string::npos) return HotkeyAction::TOGGLE_DRAW;
+            }
+        }
         std::lock_guard<std::mutex> lock(hotkey_mutex_);
         if (hotkey_queue_.empty()) {
             return HotkeyAction::NONE;
@@ -133,6 +239,23 @@ public:
         HotkeyAction act = hotkey_queue_.front();
         hotkey_queue_.pop();
         return act;
+    }
+
+    // Remembers the display the window is on (by frame, which works while hidden).
+    void select_capture_monitor(void* native_handle) override {
+        NSWindow* win = resolve_ns_window(native_handle);
+        if (!win) {
+            return;
+        }
+        const NSRect f = win.frame;
+        const NSPoint center = NSMakePoint(NSMidX(f), NSMidY(f));
+        for (NSScreen* screen in [NSScreen screens]) {
+            if (NSPointInRect(center, screen.frame)) {
+                NSNumber* num = screen.deviceDescription[@"NSScreenNumber"];
+                if (num) capture_display_ = static_cast<CGDirectDisplayID>(num.unsignedIntValue);
+                return;
+            }
+        }
     }
 
     bool capture_single_frame(CaptureFrame& out) override {
@@ -144,7 +267,7 @@ public:
                 return true;
             }
         }
-        CGImageRef img = capture_main_display_image();
+        CGImageRef img = capture_display_image(capture_display_ != 0 ? capture_display_ : CGMainDisplayID());
         if (!img) {
             return false;
         }
@@ -244,10 +367,19 @@ public:
     }
 
 private:
-    // One-shot screenshot of the main display. CGDisplayCreateImage is gone from
-    // the macOS 15 SDK, so this goes through ScreenCaptureKit (macOS 14+) and
-    // waits for its async callback. Returns a +1 CGImageRef or nullptr.
-    static CGImageRef capture_main_display_image() {
+    // The app to hand keyboard focus back to when the overlay steps aside.
+    void remember_frontmost_app() {
+        NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (front && front.processIdentifier != getpid()) {
+            previous_app_ = front;
+        }
+    }
+
+    // One-shot screenshot of a display, without this app's own windows.
+    // CGDisplayCreateImage is gone from the macOS 15 SDK, so this goes through
+    // ScreenCaptureKit (macOS 14+) and waits for its async callback. Returns a +1
+    // CGImageRef or nullptr.
+    static CGImageRef capture_display_image(CGDirectDisplayID wanted) {
         if (@available(macOS 14.0, *)) {
             __block CGImageRef result = nullptr;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -256,9 +388,8 @@ private:
                                                         completionHandler:^(SCShareableContent* content, NSError* err) {
                 SCDisplay* display = nil;
                 if (!err) {
-                    const CGDirectDisplayID mainId = CGMainDisplayID();
                     for (SCDisplay* d in content.displays) {
-                        if (d.displayID == mainId) {
+                        if (d.displayID == wanted) {
                             display = d;
                             break;
                         }
@@ -271,7 +402,14 @@ private:
                     dispatch_semaphore_signal(sem);
                     return;
                 }
-                SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+                // Leave out the overlays themselves, whether or not they are hidden yet.
+                NSMutableArray<SCRunningApplication*>* self_apps = [NSMutableArray array];
+                for (SCRunningApplication* app in content.applications) {
+                    if (app.processID == getpid()) [self_apps addObject:app];
+                }
+                SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display
+                                                             excludingApplications:self_apps
+                                                                  exceptingWindows:@[]];
                 SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
                 const CGFloat scale = filter.pointPixelScale;
                 config.width = static_cast<size_t>(filter.contentRect.size.width * scale);
@@ -317,6 +455,9 @@ private:
     }
 
     CFMachPortRef event_tap_ = nullptr;
+    int ipc_fd_ = -1;
+    NSRunningApplication* previous_app_ = nil;
+    CGDirectDisplayID capture_display_ = 0;
     std::mutex hotkey_mutex_;
     std::queue<HotkeyAction> hotkey_queue_;
 

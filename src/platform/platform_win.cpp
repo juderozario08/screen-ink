@@ -294,6 +294,35 @@ public:
         }
     }
 
+    // Hands the foreground to the topmost normal window below the overlays (the one
+    // the user was working in), so typing goes there again without a click.
+    void yield_focus() override {
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        GetWindowThreadProcessId(fg, &fg_pid);
+        if (fg == nullptr || fg_pid != GetCurrentProcessId()) {
+            return; // someone else already has it
+        }
+        for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid == GetCurrentProcessId() || !IsWindowVisible(h) || IsIconic(h)) {
+                continue;
+            }
+            const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0 ||
+                GetWindow(h, GW_OWNER) != nullptr) {
+                continue;
+            }
+            RECT r{};
+            if (!GetWindowRect(h, &r) || r.right - r.left <= 0 || r.bottom - r.top <= 0) {
+                continue;
+            }
+            SetForegroundWindow(h);
+            return;
+        }
+    }
+
     bool register_hotkeys() override {
         if (hotkeys_registered_) {
             return true;
@@ -583,7 +612,9 @@ private:
                 if (ReadFile(pipe, buf, sizeof(buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
                     std::string cmd(buf, bytes_read);
                     std::lock_guard<std::mutex> lock(ipc_mutex_);
-                    if (cmd.find("--zoom") != std::string::npos) {
+                    if (cmd.find("--quit") != std::string::npos) {
+                        hotkey_queue_.push(HotkeyAction::QUIT);
+                    } else if (cmd.find("--zoom") != std::string::npos) {
                         hotkey_queue_.push(HotkeyAction::TOGGLE_ZOOM);
                     } else if (cmd.find("--toggle") != std::string::npos) {
                         hotkey_queue_.push(HotkeyAction::TOGGLE_DRAW);

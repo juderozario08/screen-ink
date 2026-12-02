@@ -1,5 +1,8 @@
 #include "render/hud.hpp"
 
+#include <stb_easy_font.h>
+
+#include <algorithm>
 #include <cmath>
 #include <glm/geometric.hpp>
 
@@ -14,6 +17,57 @@ constexpr float kSwatchGap = 4.0f;
 constexpr float kPadX = 14.0f;
 constexpr float kPadY = 10.0f;
 constexpr float kBottomMargin = 20.0f;
+
+// Shortcuts panel. stb_easy_font draws ~6px-wide, 12px-high cells; scaled up 2x.
+constexpr float kTextScale = 2.0f;
+constexpr float kTitleScale = 2.5f;
+constexpr float kLineHeight = 12.0f * kTextScale;
+constexpr float kHelpPad = 22.0f;
+constexpr float kHelpColumnGap = 28.0f;
+constexpr float kHelpGapAboveBar = 12.0f;
+constexpr const char* kHelpTitle = "Keyboard shortcuts";
+constexpr const char* kHelpFooter = "Press I, ? or Esc to close";
+
+float text_width(const std::string& text, float scale) {
+    std::string copy = text;
+    return static_cast<float>(stb_easy_font_width(copy.data())) * scale;
+}
+
+// Text as filled quads, joined into one triangle strip (one draw call).
+void append_text(std::vector<HudDrawCmd>& cmds,
+                 const std::string& text,
+                 const glm::vec2& pos,
+                 float scale,
+                 const glm::vec4& color) {
+    struct EasyFontVertex {
+        float x, y, z;
+        unsigned char rgba[4];
+    };
+    std::string copy = text;
+    std::vector<EasyFontVertex> buf(copy.size() * 70 + 16); // ~270 bytes per char
+    const int quads = stb_easy_font_print(0.0f, 0.0f, copy.data(), nullptr, buf.data(),
+                                          static_cast<int>(buf.size() * sizeof(EasyFontVertex)));
+    HudDrawCmd cmd;
+    cmd.color = color;
+    cmd.half_width_px = 0.0f;
+    cmd.aa_enabled = false;
+    auto vtx = [&](const EasyFontVertex& v) -> StrokeVertex {
+        return {pos + glm::vec2(v.x, v.y) * scale, {0.0f, 0.0f}, 0.0f};
+    };
+    for (int q = 0; q < quads; ++q) {
+        const EasyFontVertex* v = &buf[static_cast<std::size_t>(q) * 4];
+        const StrokeVertex p0 = vtx(v[0]), p1 = vtx(v[1]), p2 = vtx(v[2]), p3 = vtx(v[3]);
+        if (!cmd.vertices.empty()) {
+            // Degenerate triangles bridge to the next quad.
+            cmd.vertices.push_back(cmd.vertices.back());
+            cmd.vertices.push_back(p0);
+        }
+        cmd.vertices.insert(cmd.vertices.end(), {p0, p1, p3, p2});
+    }
+    if (!cmd.vertices.empty()) {
+        cmds.push_back(std::move(cmd));
+    }
+}
 
 void append_rect_fill(std::vector<HudDrawCmd>& cmds,
                       const glm::vec2& pos,
@@ -121,7 +175,8 @@ glm::vec2 layout_buttons(std::vector<HudButton>& out) {
     }
     add(HudAction::WIDTH_CYCLE, 0, kGroupGap);
     add(HudAction::PIN_PASSTHROUGH, 0, kButtonGap);
-    add(HudAction::CLEAR_CANVAS, 0, 0.0f);
+    add(HudAction::CLEAR_CANVAS, 0, kGroupGap);
+    add(HudAction::INFO, 0, 0.0f);
 
     return {x + kPadX, kPadY * 2.0f + kButtonSize};
 }
@@ -164,6 +219,7 @@ HudClick HudBar::handle_click(const glm::vec2& mouse_px,
             case HudAction::WIDTH_CYCLE: state.width_preset = (state.width_preset + 1) % kWidthPresetCount; break;
             case HudAction::PIN_PASSTHROUGH:
             case HudAction::CLEAR_CANVAS:
+            case HudAction::INFO:
             case HudAction::NONE:
                 break;
         }
@@ -206,6 +262,8 @@ std::vector<HudDrawCmd> HudBar::build_draw_list(const AppState& state,
             is_active = (static_cast<int>(state.active_tool) == btn.index);
         } else if (btn.action == HudAction::PIN_PASSTHROUGH) {
             is_active = (state.mode == AppMode::PASSTHROUGH);
+        } else if (btn.action == HudAction::INFO) {
+            is_active = state.show_help;
         }
 
         glm::vec4 bg = is_active
@@ -269,13 +327,72 @@ std::vector<HudDrawCmd> HudBar::build_draw_list(const AppState& state,
                 append_screen_line(cmds, {c.x - 7.0f, c.y + 7.0f}, {c.x + 7.0f, c.y - 7.0f}, 1.5f, red);
                 break;
             }
+            case HudAction::INFO: {
+                // An "i" in a circle.
+                append_ellipse(cmds, c, {9.0f, 9.0f}, 1.2f, fg);
+                append_rect_fill(cmds, {c.x - 1.2f, c.y - 5.5f}, {2.4f, 2.4f}, fg);
+                append_screen_line(cmds, {c.x, c.y - 1.5f}, {c.x, c.y + 5.5f}, 1.2f, fg);
+                break;
+            }
             case HudAction::COLOR:
             case HudAction::NONE:
                 break;
         }
     }
 
+    if (state.show_help) {
+        append_help_panel(cmds, viewport_size);
+    }
     return cmds;
+}
+
+glm::vec4 HudBar::help_rect(const glm::vec2& viewport_size) const {
+    float key_w = 0.0f;
+    float desc_w = 0.0f;
+    for (const auto& [keys, desc] : help_lines_) {
+        key_w = std::max(key_w, text_width(keys, kTextScale));
+        desc_w = std::max(desc_w, text_width(desc, kTextScale));
+    }
+    const float content_w = std::max({key_w + kHelpColumnGap + desc_w,
+                                      text_width(kHelpTitle, kTitleScale),
+                                      text_width(kHelpFooter, kTextScale)});
+    const float w = content_w + kHelpPad * 2.0f;
+    const float h = kHelpPad * 2.0f + 12.0f * kTitleScale + 10.0f +
+                    kLineHeight * static_cast<float>(help_lines_.size()) + 10.0f + kLineHeight;
+    const glm::vec4 bar = bar_rect(viewport_size);
+    const float x = std::floor((viewport_size.x - w) * 0.5f);
+    const float y = std::max(8.0f, bar.y - kHelpGapAboveBar - h);
+    return {x, y, w, h};
+}
+
+bool HudBar::hit_test_help(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const {
+    const glm::vec4 r = help_rect(viewport_size);
+    return point_in_rect(mouse_px, {r.x, r.y}, {r.z, r.w});
+}
+
+void HudBar::append_help_panel(std::vector<HudDrawCmd>& cmds, const glm::vec2& viewport_size) const {
+    const glm::vec4 r = help_rect(viewport_size);
+    append_rect_fill(cmds, {r.x, r.y}, {r.z, r.w}, {0.09f, 0.10f, 0.13f, 0.99f});
+    append_rect_outline(cmds, {r.x, r.y}, {r.z, r.w}, 0.8f, {0.32f, 0.35f, 0.42f, 0.90f});
+
+    const glm::vec4 title_color{0.95f, 0.97f, 1.0f, 1.0f};
+    const glm::vec4 key_color{0.55f, 0.78f, 1.0f, 1.0f};
+    const glm::vec4 text_color{0.88f, 0.90f, 0.94f, 1.0f};
+    const glm::vec4 dim_color{0.60f, 0.63f, 0.70f, 1.0f};
+
+    float key_w = 0.0f;
+    for (const auto& line : help_lines_) key_w = std::max(key_w, text_width(line.first, kTextScale));
+
+    float y = r.y + kHelpPad;
+    append_text(cmds, kHelpTitle, {r.x + kHelpPad, y}, kTitleScale, title_color);
+    y += 12.0f * kTitleScale + 10.0f;
+    for (const auto& [keys, desc] : help_lines_) {
+        append_text(cmds, keys, {r.x + kHelpPad, y}, kTextScale, key_color);
+        append_text(cmds, desc, {r.x + kHelpPad + key_w + kHelpColumnGap, y}, kTextScale, text_color);
+        y += kLineHeight;
+    }
+    y += 10.0f;
+    append_text(cmds, kHelpFooter, {r.x + kHelpPad, y}, kTextScale, dim_color);
 }
 
 } // namespace screen_ink

@@ -520,4 +520,74 @@ void GLRenderer::render(const AppState& state,
     }
 }
 
+bool GLRenderer::render_snapshot(Canvas& canvas, std::vector<std::uint8_t>& rgba,
+                                 int& width, int& height) {
+    if (!initialized_ || !has_desktop_frame_ || tex_width_ <= 0 || tex_height_ <= 0) {
+        return false;
+    }
+    width = tex_width_;
+    height = tex_height_;
+
+    GlTexture color;
+    color.create();
+    glBindTexture(GL_TEXTURE_2D, color.id());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    GlFramebuffer fbo;
+    fbo.create();
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo.id());
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color.id(), 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return false;
+    }
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    // The desktop at 1x, filling the frame.
+    glUseProgram(quad_prog_.id());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, desktop_tex_.id());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glUniform1i(glGetUniformLocation(quad_prog_.id(), "u_tex"), 0);
+    glUniform2f(glGetUniformLocation(quad_prog_.id(), "u_pan"), 0.0f, 0.0f);
+    glUniform1f(glGetUniformLocation(quad_prog_.id(), "u_zoom"), 1.0f);
+    glUniform1f(glGetUniformLocation(quad_prog_.id(), "u_opacity"), 1.0f);
+    glBindVertexArray(quad_vao_.id());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // Strokes are in normalized monitor coordinates, so they line up at any size.
+    Camera2D camera;
+    camera.viewport_size = {static_cast<float>(width), static_cast<float>(height)};
+    canvas.rebuild_dirty_meshes(camera.aspect_ratio());
+    for (const auto& stroke : canvas.strokes()) {
+        for (const auto& mesh : stroke.cached_meshes) {
+            draw_ribbon(mesh.vertices, stroke.color, stroke.half_width_norm,
+                        camera.pan, camera.zoom, camera.viewport_size, false, true);
+        }
+    }
+
+    // GL rows are bottom-up; image files are top-down.
+    const std::size_t row = static_cast<std::size_t>(width) * 4u;
+    std::vector<std::uint8_t> bottom_up(row * static_cast<std::size_t>(height));
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bottom_up.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    rgba.resize(bottom_up.size());
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(rgba.data() + static_cast<std::size_t>(y) * row,
+                    bottom_up.data() + static_cast<std::size_t>(height - 1 - y) * row, row);
+    }
+    for (std::size_t i = 3; i < rgba.size(); i += 4) {
+        rgba[i] = 255;
+    }
+    return true;
+}
+
 } // namespace screen_ink

@@ -93,6 +93,7 @@ struct AppState {
     int width_preset = 1;
 
     bool running = true;
+    bool show_help = false; // keyboard shortcuts panel (info button / I / ?)
     bool is_drawing = false;
     bool is_panning = false;
 

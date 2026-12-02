@@ -1,7 +1,10 @@
 #include "app_state.hpp"
 #include "core/camera.hpp"
 #include "core/canvas.hpp"
+#include "io/png_writer.hpp"
+#include "launcher.hpp"
 #include "platform/platform.hpp"
+#include "platform/system.hpp"
 #include "render/gl_renderer.hpp"
 #include "render/hud.hpp"
 
@@ -12,7 +15,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
+#include <filesystem>
 #include <iostream>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,31 +27,43 @@ namespace screen_ink {
 namespace {
 
 void print_help(const char* argv0) {
+    const std::string hk = sys::default_hotkey_text();
     std::cout
         << "screen-ink - Cross-platform desktop screen annotation & live zoom utility\n\n"
         << "Usage: " << (argv0 ? argv0 : "screen-ink") << " [OPTIONS]\n\n"
         << "Options:\n"
-        << "  --help, -h       Show this help message and exit\n"
-        << "  --self-test      Run headless camera & geometry sanity checks and exit\n"
-        << "  --toggle         Toggle drawing overlay on a running screen-ink instance\n"
-        << "  --zoom           Toggle zoom inspection on a running screen-ink instance\n"
-        << "  --show           Start immediately in OVERLAY_DRAW mode\n\n"
-        << "Hotkeys:\n"
-        << "  Ctrl+Alt+D       Toggle OVERLAY_DRAW mode\n"
-        << "  Ctrl+Alt+Z       Toggle ZOOM_INSPECT mode\n"
-        << "  Tab              Toggle PASSTHROUGH (click-through) mode\n"
-        << "  Escape           Exit zoom, or clear everything and hide\n"
+        << "  (none), --show   Start the drawing overlay\n"
+        << "  --toggle         Quit the running overlay, or start one if none is running\n"
+        << "  --daemon         Run the background hotkey daemon: the hotkey runs --toggle\n"
+        << "  --hotkey KEYS    Hotkey for --daemon / --install (default " << hk << ")\n"
+        << "  --install        Start the daemon at login and now (asks for the hotkey\n"
+        << "                   unless --hotkey is given)\n"
+        << "  --uninstall      Remove the login entry and stop the daemon\n"
+        << "  --zoom           Toggle zoom inspection on a running overlay\n"
+        << "  --self-test      Run headless sanity checks and exit\n"
+        << "  --help, -h       Show this help message and exit\n\n"
+        << "Global hotkeys:\n"
+        << "  " << hk << std::string(hk.size() < 17 ? 17 - hk.size() : 1, ' ')
+        << "Start / quit screen-ink (with the daemon running)\n"
+        << "  Ctrl+Alt+D       Show the toolbar again after Esc\n"
+        << "  Ctrl+Alt+Z       Toggle ZOOM_INSPECT mode\n\n"
+        << "In the overlay:\n"
+        << "  Escape           Exit zoom, else hide the toolbar; drawings stay on screen\n"
+        << "                   and clicks go through to the windows below\n"
+        << "  Tab              Toggle click-through (toolbar hidden while on)\n"
+        << "  P                Screenshot of the monitor under the mouse, with drawings,\n"
+        << "                   saved to your Pictures folder\n"
+        << "  C                Clear all drawings on every monitor\n"
+        << "  Delete           Clear the monitor under the mouse\n"
         << "  Ctrl+Z / Ctrl+Y  Undo / Redo (Ctrl+Shift+Z also redoes)\n"
-        << "  C or Delete      Clear the monitor under the mouse\n"
-        << "  1 / P            Pen          2 / H  Highlighter\n"
+        << "  1                Pen          2 / H  Highlighter\n"
         << "  3 / L            Line         4 / A  Arrow\n"
         << "  5 / R            Rectangle    6 / O  Ellipse\n"
         << "  [ and ]          Previous / next colour (or click a swatch)\n"
         << "  W                Cycle stroke width\n"
         << "  Mouse Wheel      Zoom in/out on that monitor (1.0x - 16.0x)\n"
         << "  Middle Mouse     Pan while zoomed\n\n"
-        << "The overlay covers every monitor; the toolbar follows the mouse.\n"
-        << "In click-through mode (Tab), press Ctrl+Alt+D to get back to drawing.\n";
+        << "The overlay covers every monitor; the toolbar follows the mouse.\n";
 }
 
 // Every tool must produce drawable meshes, including degenerate input
@@ -125,6 +143,9 @@ int run_self_test() {
 
     std::cout << "[PASS] Camera2D round-trip across 1x/4x/16x max_error=" << max_error
               << " (< 1e-5), anchor_error=" << anchor_err << "\n";
+    if (!self_test_hotkeys()) {
+        return 1;
+    }
     return run_geometry_self_test();
 }
 
@@ -224,7 +245,10 @@ struct Overlay {
 
 class Application {
 public:
-    int run(bool start_visible) {
+    // The start/quit hotkey, shown in the shortcuts panel.
+    explicit Application(std::string quit_hotkey) : quit_hotkey_(std::move(quit_hotkey)) {}
+
+    int run() {
         platform_ = create_platform();
         if (!platform_) {
             std::cerr << "[screen-ink] Failed to create platform backend\n";
@@ -264,21 +288,22 @@ public:
         platform_->register_hotkeys();
         platform_->start_ipc_server();
         setup_tray();
+        hud_.set_help_lines(help_lines());
 
         std::cout << "[screen-ink] Running on " << overlays_.size() << " monitor(s). "
-                  << "Ctrl+Alt+D toggles drawing, Ctrl+Alt+Z zooms, Esc hides. "
+                  << "Esc hides the toolbar, P takes a screenshot, C clears. "
                   << "Run with --help for all shortcuts.\n";
 
-        if (start_visible) {
-            enter_mode(AppMode::OVERLAY_DRAW);
-        }
+        enter_mode(AppMode::OVERLAY_DRAW);
 
         while (state_.running) {
             process_events();
             poll_platform_hotkeys();
             const bool rendered = render_dirty_overlays();
             if (!rendered) {
-                SDL_Delay(state_.mode == AppMode::HIDDEN ? 25 : 4);
+                // Nothing to draw while the toolbar is hidden: check in less often.
+                const bool idle = state_.mode == AppMode::HIDDEN || state_.mode == AppMode::PASSTHROUGH;
+                SDL_Delay(idle ? 25 : 4);
             }
         }
 
@@ -569,6 +594,10 @@ private:
         } else {
             SDL_ShowCursor();
         }
+        if (next_mode == AppMode::PASSTHROUGH) {
+            state_.show_help = false;
+            platform_->yield_focus(); // typing goes back to the user's app
+        }
         mark_all_dirty();
     }
 
@@ -580,10 +609,111 @@ private:
         }
     }
 
+    // Rows of the shortcuts panel (info button / I / ?).
+    std::vector<std::pair<std::string, std::string>> help_lines() const {
+        const std::string ctrl_alt = std::string("Ctrl+") + sys::alt_key_name() + "+";
+        return {
+            {"Esc", "Hide the toolbar - drawings stay, use your computer"},
+            {ctrl_alt + "D", "Show the toolbar again"},
+            {quit_hotkey_, "Quit screen-ink (clears all drawings)"},
+            {"P", "Screenshot this monitor to Pictures"},
+            {"C", "Clear all drawings"},
+            {"Delete", "Clear this monitor"},
+            {"Ctrl+Z / Ctrl+Y", "Undo / redo"},
+            {"1  2  3  4  5  6", "Pen, highlighter, line, arrow, rectangle, ellipse"},
+            {"H  L  A  R  O", "Highlighter, line, arrow, rectangle, ellipse"},
+            {"[  ]", "Previous / next colour"},
+            {"W", "Stroke width"},
+            {"Tab", "Click-through on / off"},
+            {"Mouse wheel", "Zoom in / out (" + ctrl_alt + "Z also toggles)"},
+            {"Middle drag", "Pan while zoomed"},
+            {"I  or  ?", "Show / hide this list"},
+        };
+    }
+
+    void set_help(bool visible) {
+        if (state_.show_help == visible) return;
+        state_.show_help = visible;
+        if (active_ != nullptr) active_->dirty = true;
+    }
+
+    // ---- Screenshot ------------------------------------------------------------------
+
+    // Where screenshots go: the user's Pictures folder (home as a fallback), named
+    // by date and time, never overwriting an earlier one.
+    static std::string screenshot_path() {
+        const char* dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
+        if (dir == nullptr) dir = SDL_GetUserFolder(SDL_FOLDER_HOME);
+        std::string base = dir ? dir : "";
+        const std::time_t now = std::time(nullptr);
+        char stamp[32] = "screenshot";
+        if (const std::tm* tm = std::localtime(&now)) {
+            std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
+        }
+        std::string path = base + "screen-ink_" + stamp + ".png";
+        for (int n = 2; std::filesystem::exists(std::filesystem::path(
+                            std::u8string(path.begin(), path.end()))); ++n) {
+            path = base + "screen-ink_" + stamp + "-" + std::to_string(n) + ".png";
+        }
+        return path;
+    }
+
+    // Saves the monitor under the mouse, with its drawings and without the toolbar,
+    // as a PNG. While zoomed it uses the zoom snapshot already taken.
+    void take_screenshot() {
+        Overlay* o = active_ != nullptr ? active_ : overlay_under_mouse();
+        if (o == nullptr) {
+            return;
+        }
+        stop_drawing();
+        const bool use_zoom_snapshot =
+            state_.mode == AppMode::ZOOM_INSPECT && o == zoom_ && o->renderer.has_capture_frame();
+        if (!use_zoom_snapshot) {
+            // Capture the desktop without the overlay, then draw the strokes onto it.
+            SDL_Window* w = o->window.get();
+            platform_->select_capture_monitor(w);
+            SDL_HideWindow(w);
+            SDL_SyncWindow(w);
+            SDL_Delay(60); // let the compositor drop the overlay from the screen
+            CaptureFrame frame;
+            const bool captured = platform_->capture_single_frame(frame);
+            apply_mode_to(*o);
+            if (state_.mode != AppMode::PASSTHROUGH) SDL_RaiseWindow(w);
+            if (!captured || !o->make_current()) {
+                std::cerr << "[screen-ink] Screenshot failed: could not capture the screen\n";
+                return;
+            }
+            o->renderer.upload_capture_frame(frame);
+        } else if (!o->make_current()) {
+            return;
+        }
+
+        std::vector<std::uint8_t> rgba;
+        int width = 0;
+        int height = 0;
+        const bool rendered = o->renderer.render_snapshot(o->canvas, rgba, width, height);
+        if (!use_zoom_snapshot) {
+            o->renderer.clear_capture_frame();
+        }
+        o->dirty = true;
+        if (!rendered) {
+            std::cerr << "[screen-ink] Screenshot failed: could not render it\n";
+            return;
+        }
+        const std::string path = screenshot_path();
+        if (write_png(path, rgba, width, height)) {
+            std::cout << "[screen-ink] Screenshot saved to " << path << "\n";
+        } else {
+            std::cerr << "[screen-ink] Screenshot failed: could not write " << path << "\n";
+        }
+    }
+
     void handle_hotkey_action(HotkeyAction act) {
         switch (act) {
             case HotkeyAction::TOGGLE_DRAW:
-                enter_mode(state_.mode == AppMode::OVERLAY_DRAW ? AppMode::HIDDEN : AppMode::OVERLAY_DRAW);
+                // Hiding the toolbar keeps the drawings up (click-through);
+                // quitting is the start/quit hotkey's job.
+                enter_mode(state_.mode == AppMode::OVERLAY_DRAW ? AppMode::PASSTHROUGH : AppMode::OVERLAY_DRAW);
                 break;
             case HotkeyAction::TOGGLE_ZOOM:
                 if (state_.mode == AppMode::ZOOM_INSPECT) {
@@ -601,12 +731,18 @@ private:
                 }
                 break;
             case HotkeyAction::ESCAPE:
-                if (state_.mode == AppMode::ZOOM_INSPECT) {
+                // Close the shortcuts panel, then exit zoom; otherwise hide the
+                // toolbar but keep the drawings on screen, letting clicks through.
+                if (state_.show_help) {
+                    set_help(false);
+                } else if (state_.mode == AppMode::ZOOM_INSPECT) {
                     enter_mode(AppMode::OVERLAY_DRAW);
                 } else {
-                    clear_all();
-                    enter_mode(AppMode::HIDDEN);
+                    enter_mode(AppMode::PASSTHROUGH);
                 }
+                break;
+            case HotkeyAction::QUIT:
+                state_.running = false;
                 break;
             case HotkeyAction::NONE:
                 break;
@@ -640,13 +776,21 @@ private:
             }
         };
 
-        add_item("Toggle Draw (Ctrl+Alt+D)", [](void* userdata, SDL_TrayEntry*) {
+        add_item("Show / Hide Toolbar (Ctrl+Alt+D)", [](void* userdata, SDL_TrayEntry*) {
             static_cast<Application*>(userdata)->handle_hotkey_action(HotkeyAction::TOGGLE_DRAW);
         });
         add_item("Toggle Zoom (Ctrl+Alt+Z)", [](void* userdata, SDL_TrayEntry*) {
             static_cast<Application*>(userdata)->handle_hotkey_action(HotkeyAction::TOGGLE_ZOOM);
         });
-        add_item("Clear All Annotations", [](void* userdata, SDL_TrayEntry*) {
+        add_item("Keyboard Shortcuts (I)", [](void* userdata, SDL_TrayEntry*) {
+            auto* app = static_cast<Application*>(userdata);
+            if (app->state_.mode == AppMode::PASSTHROUGH) app->enter_mode(AppMode::OVERLAY_DRAW);
+            app->set_help(true);
+        });
+        add_item("Screenshot (P)", [](void* userdata, SDL_TrayEntry*) {
+            static_cast<Application*>(userdata)->take_screenshot();
+        });
+        add_item("Clear All Annotations (C)", [](void* userdata, SDL_TrayEntry*) {
             static_cast<Application*>(userdata)->clear_all();
         });
         SDL_InsertTrayEntryAt(menu, -1, nullptr, SDL_TRAYENTRY_BUTTON);
@@ -728,13 +872,19 @@ private:
             if (o != nullptr && o->canvas.undo()) o->dirty = true;
         } else if (ctrl) {
             return;
-        } else if (key == SDLK_C || key == SDLK_DELETE) {
+        } else if (key == SDLK_I || key == SDLK_QUESTION || (key == SDLK_SLASH && shift)) {
+            set_help(!state_.show_help);
+        } else if (key == SDLK_P) {
+            take_screenshot();
+        } else if (key == SDLK_C) {
+            clear_all();
+        } else if (key == SDLK_DELETE) {
             if (o != nullptr) {
                 if (drawing_on_ == o) stop_drawing();
                 o->canvas.clear();
                 o->dirty = true;
             }
-        } else if (key == SDLK_1 || key == SDLK_P) {
+        } else if (key == SDLK_1) {
             select_tool(ToolType::PEN);
         } else if (key == SDLK_2 || key == SDLK_H) {
             select_tool(ToolType::HIGHLIGHTER);
@@ -768,8 +918,16 @@ private:
                     enter_mode(AppMode::PASSTHROUGH);
                 } else if (click.action == HudAction::CLEAR_CANVAS) {
                     o.canvas.clear();
+                } else if (click.action == HudAction::INFO) {
+                    set_help(!state_.show_help);
                 }
                 o.dirty = true;
+                return;
+            }
+            if (state_.show_help) {
+                // A click on the panel does nothing; a click elsewhere closes it
+                // (without starting a stroke).
+                if (!hud_.hit_test_help(state_.mouse_px, o.camera.viewport_size)) set_help(false);
                 return;
             }
             if (state_.mode == AppMode::OVERLAY_DRAW || state_.mode == AppMode::ZOOM_INSPECT) {
@@ -813,8 +971,8 @@ private:
                     break;
 
                 case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                    // Alt+F4 on an overlay hides the overlays; quit from the tray.
-                    enter_mode(AppMode::HIDDEN);
+                    // Alt+F4 / Cmd+Q on an overlay quits, like the start/quit hotkey.
+                    state_.running = false;
                     break;
 
                 case SDL_EVENT_WINDOW_MOUSE_ENTER:
@@ -893,6 +1051,7 @@ private:
     Overlay* active_ = nullptr;     // monitor the mouse is on (toolbar + shortcuts)
     Overlay* zoom_ = nullptr;       // monitor being zoomed, in ZOOM_INSPECT
     Overlay* drawing_on_ = nullptr; // monitor with the stroke in progress
+    std::string quit_hotkey_;
     UniqueSurface tray_icon_;
     UniqueTray tray_;
     HudBar hud_;
@@ -903,9 +1062,11 @@ private:
 } // namespace screen_ink
 
 int main(int argc, char** argv) {
-    bool start_visible = false;
+    enum class Command { RUN, TOGGLE, DAEMON, INSTALL, UNINSTALL };
+    Command command = Command::RUN;
+    std::optional<std::string> hotkey;
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             screen_ink::print_help(argv[0]);
             return 0;
@@ -913,7 +1074,7 @@ int main(int argc, char** argv) {
         if (arg == "--self-test") {
             return screen_ink::run_self_test();
         }
-        if (arg == "--toggle" || arg == "--zoom") {
+        if (arg == "--zoom") {
             auto platform = screen_ink::create_platform();
             if (platform && platform->send_cli_command(arg)) {
                 std::cout << "Sent " << arg << " to running screen-ink instance.\n";
@@ -922,11 +1083,43 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (arg == "--show") {
-            start_visible = true;
+        if (arg == "--hotkey") {
+            if (i + 1 >= argc) {
+                std::cerr << "--hotkey needs a value, e.g. --hotkey " << screen_ink::sys::default_hotkey_text() << "\n";
+                return 2;
+            }
+            hotkey = argv[++i];
+        } else if (arg == "--toggle") {
+            command = Command::TOGGLE;
+        } else if (arg == "--daemon") {
+            command = Command::DAEMON;
+        } else if (arg == "--install") {
+            command = Command::INSTALL;
+        } else if (arg == "--uninstall") {
+            command = Command::UNINSTALL;
+        } else if (arg != "--show") {
+            std::cerr << "Unknown option " << arg << " (see --help)\n";
+            return 2;
         }
     }
 
-    screen_ink::Application app;
-    return app.run(start_visible);
+    switch (command) {
+        case Command::TOGGLE:
+            return screen_ink::toggle_overlay();
+        case Command::DAEMON:
+            return screen_ink::run_daemon(hotkey.value_or(screen_ink::sys::default_hotkey_text()));
+        case Command::INSTALL:
+            return screen_ink::install_daemon(hotkey);
+        case Command::UNINSTALL:
+            return screen_ink::uninstall_daemon();
+        case Command::RUN:
+            break;
+    }
+    // Started by the daemon, --hotkey is the shortcut it listens for.
+    std::string quit_hotkey = screen_ink::sys::default_hotkey_text();
+    if (hotkey) {
+        if (auto hk = screen_ink::parse_hotkey(*hotkey)) quit_hotkey = screen_ink::format_hotkey(*hk);
+    }
+    screen_ink::Application app(quit_hotkey);
+    return app.run();
 }

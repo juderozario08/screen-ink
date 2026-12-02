@@ -146,6 +146,16 @@ public:
 #endif
     }
 
+    // Focus follows the pointer to the window under the (now click-through) overlay.
+    void yield_focus() override {
+#ifdef SCREEN_INK_HAS_X11
+        if (!is_wayland_ && x11_display_) {
+            XSetInputFocus(x11_display_, PointerRoot, RevertToPointerRoot, CurrentTime);
+            XFlush(x11_display_);
+        }
+#endif
+    }
+
     bool register_hotkeys() override {
         start_ipc_server();
 #ifdef SCREEN_INK_HAS_X11
@@ -301,6 +311,9 @@ private:
             return HotkeyAction::NONE;
         }
         std::string cmd(buf, static_cast<std::size_t>(n));
+        if (cmd.find("--quit") != std::string::npos) {
+            return HotkeyAction::QUIT;
+        }
         if (cmd.find("--zoom") != std::string::npos) {
             return HotkeyAction::TOGGLE_ZOOM;
         }

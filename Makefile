@@ -2,6 +2,9 @@
 #
 #   make            configure (first time only) + build, in parallel
 #   make run        build, then start with the drawing overlay showing
+#   make install    build, then install the start/quit hotkey daemon (asks for the
+#                   hotkey; or `make install HOTKEY=Ctrl+Alt+P`), runs at login
+#   make uninstall  remove the hotkey daemon and its login entry
 #   make test       build, then run the CTest suite in parallel
 #   make rebuild    clean + build
 #   make clean      delete the build directory
@@ -52,7 +55,7 @@ export CMAKE_BUILD_PARALLEL_LEVEL := $(JOBS)
 CONFIGURE := cmake -S . -B $(BUILD_DIR) -G "$(GENERATOR)" \
              -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -Wno-unused-cli
 
-.PHONY: all configure build run test rebuild clean help
+.PHONY: all configure build run install uninstall test rebuild clean help
 
 all: build
 
@@ -70,6 +73,12 @@ build: $(CACHE)
 run: build
 	./$(BIN) --show
 
+install: build
+	./$(BIN) --install $(if $(HOTKEY),--hotkey "$(HOTKEY)")
+
+uninstall:
+	./$(BIN) --uninstall
+
 test: build
 	ctest --test-dir $(BUILD_DIR) -C $(BUILD_TYPE) --output-on-failure --parallel $(JOBS)
 
@@ -81,5 +90,5 @@ clean:
 	cmake -E rm -rf $(BUILD_DIR)
 
 help:
-	@echo "Targets: all (default), configure, build, run, test, rebuild, clean"
+	@echo "Targets: all (default), configure, build, run, install, uninstall, test, rebuild, clean"
 	@echo "Variables: BUILD_DIR=$(BUILD_DIR) BUILD_TYPE=$(BUILD_TYPE) JOBS=$(JOBS) GENERATOR=$(GENERATOR)"

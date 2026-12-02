@@ -80,12 +80,21 @@ if(_jinja2_missing)
     find_package(Python COMPONENTS Interpreter REQUIRED)
 endif()
 
-FetchContent_MakeAvailable(SDL3 glm glad)
+# stb_image_write (single header) for saving screenshots as PNG
+FetchContent_Declare(
+    stb
+    URL https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(SDL3 glm glad stb)
 
 glad_add_library(glad_gl_core_33 STATIC REPRODUCIBLE API gl:core=3.3)
 
 set(CORE_SOURCES
     src/main.cpp
+    src/launcher.cpp
+    src/io/png_writer.cpp
     src/core/camera.cpp
     src/core/canvas.cpp
     src/core/geometry.cpp
@@ -94,11 +103,13 @@ set(CORE_SOURCES
 )
 
 if(WIN32)
-    set(PLATFORM_SOURCES src/platform/platform_win.cpp)
+    set(PLATFORM_SOURCES src/platform/platform_win.cpp src/platform/system_win.cpp)
 elseif(APPLE)
-    set(PLATFORM_SOURCES src/platform/platform_mac.mm)
+    set(PLATFORM_SOURCES src/platform/platform_mac.mm src/platform/system_mac.mm
+                         src/platform/system_posix.cpp)
 else()
-    set(PLATFORM_SOURCES src/platform/platform_linux.cpp)
+    set(PLATFORM_SOURCES src/platform/platform_linux.cpp src/platform/system_linux.cpp
+                         src/platform/system_posix.cpp)
 endif()
 
 add_executable(screen-ink
@@ -117,6 +128,8 @@ set_target_properties(screen-ink PROPERTIES
 target_include_directories(screen-ink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+# SYSTEM: third-party header, keep our warning flags off it.
+target_include_directories(screen-ink SYSTEM PRIVATE ${stb_SOURCE_DIR})
 
 target_compile_definitions(screen-ink PRIVATE
     SCREEN_INK_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
@@ -137,6 +150,7 @@ if(WIN32)
         user32
         gdi32
         dwmapi
+        advapi32
     )
     if(MINGW)
         target_compile_options(screen-ink PRIVATE -Wall -Wextra -Wpedantic)
@@ -146,8 +160,8 @@ if(WIN32)
         target_compile_options(screen-ink PRIVATE /W4)
     endif()
 elseif(APPLE)
-    set_source_files_properties(src/platform/platform_mac.mm PROPERTIES
-        COMPILE_FLAGS "-ObjC++ -fobjc-arc"
+    set_source_files_properties(src/platform/platform_mac.mm src/platform/system_mac.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
     )
     target_compile_options(screen-ink PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(screen-ink PRIVATE
@@ -157,6 +171,7 @@ elseif(APPLE)
         "-framework QuartzCore"
         "-framework OpenGL"
         "-framework ScreenCaptureKit"
+        "-framework Carbon"
     )
 else()
     find_package(OpenGL REQUIRED)

@@ -5,6 +5,8 @@
 
 #include <glm/vec2.hpp>
 #include <glm/vec4.hpp>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace screen_ink {
@@ -15,7 +17,8 @@ enum class HudAction {
     COLOR,           // HudButton::index is the palette index
     WIDTH_CYCLE,
     PIN_PASSTHROUGH,
-    CLEAR_CANVAS
+    CLEAR_CANVAS,
+    INFO             // shows / hides the keyboard shortcuts panel
 };
 
 struct HudButton {
@@ -39,6 +42,14 @@ struct HudDrawCmd {
 
 class HudBar {
 public:
+    // Rows of the shortcuts panel: {keys, what they do}.
+    void set_help_lines(std::vector<std::pair<std::string, std::string>> lines) {
+        help_lines_ = std::move(lines);
+    }
+    // The shortcuts panel's rect {x, y, w, h} (it sits above the bar).
+    glm::vec4 help_rect(const glm::vec2& viewport_size) const;
+    bool hit_test_help(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const;
+
     std::vector<HudButton> compute_buttons(const glm::vec2& viewport_size) const;
     glm::vec4 bar_rect(const glm::vec2& viewport_size) const;
 
@@ -52,6 +63,11 @@ public:
 
     std::vector<HudDrawCmd> build_draw_list(const AppState& state,
                                             const glm::vec2& viewport_size) const;
+
+private:
+    void append_help_panel(std::vector<HudDrawCmd>& cmds, const glm::vec2& viewport_size) const;
+
+    std::vector<std::pair<std::string, std::string>> help_lines_;
 };
 
 } // namespace screen_ink

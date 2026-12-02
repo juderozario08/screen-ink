@@ -113,6 +113,12 @@ public:
 
     void upload_capture_frame(const CaptureFrame& frame);
     void clear_capture_frame();
+    bool has_capture_frame() const { return has_desktop_frame_; }
+
+    // Screenshot: draws the uploaded capture frame at 1x with the canvas's strokes
+    // on top (no HUD) into a frame-sized off-screen target and reads it back as
+    // top-down, opaque RGBA. Needs a capture frame (upload_capture_frame).
+    bool render_snapshot(Canvas& canvas, std::vector<std::uint8_t>& rgba, int& width, int& height);
 
     // Renders one overlay window. `state.mode` is that window's view mode
     // (only the zoomed monitor is in ZOOM_INSPECT); the HUD is drawn only on

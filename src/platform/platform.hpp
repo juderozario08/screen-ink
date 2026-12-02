@@ -12,7 +12,8 @@ enum class HotkeyAction {
     TOGGLE_DRAW,
     TOGGLE_ZOOM,
     TOGGLE_PIN,
-    ESCAPE
+    ESCAPE,
+    QUIT // from `screen-ink --toggle` / the hotkey daemon
 };
 
 struct CaptureFrame {
@@ -32,6 +33,9 @@ public:
 
     virtual void configure_overlay_window(void* native_handle) = 0;
     virtual void set_click_through(void* native_handle, bool enabled) = 0;
+    // Gives keyboard focus back to the app/window the user was using, when the
+    // overlay steps aside (toolbar hidden, click-through on).
+    virtual void yield_focus() {}
 
     virtual bool register_hotkeys() = 0;
     virtual HotkeyAction poll_hotkey() = 0;
