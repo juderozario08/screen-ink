@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <spawn.h>
 #include <string>
 #include <sys/stat.h>
@@ -30,6 +31,8 @@ namespace {
 constexpr const char* kGnomeSchema = "org.gnome.settings-daemon.plugins.media-keys";
 constexpr const char* kGnomeBindingPath =
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/screen-ink/";
+constexpr const char* kGnomeShowHidePath =
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/screen-ink-show-hide/";
 
 bool env_set(const char* name) {
     const char* v = std::getenv(name);
@@ -144,10 +147,13 @@ std::string gnome_binding_list(bool add) {
         const std::size_t end = current.find('\'', pos + 1);
         if (end == std::string::npos) break;
         std::string p = current.substr(pos + 1, end - pos - 1);
-        if (p != kGnomeBindingPath) paths.push_back(p);
+        if (p != kGnomeBindingPath && p != kGnomeShowHidePath) paths.push_back(p);
         pos = end + 1;
     }
-    if (add) paths.push_back(kGnomeBindingPath);
+    if (add) {
+        paths.push_back(kGnomeBindingPath);
+        paths.push_back(kGnomeShowHidePath);
+    }
     if (paths.empty()) return "@as []";
     std::string list = "[";
     for (std::size_t i = 0; i < paths.size(); ++i) {
@@ -157,16 +163,22 @@ std::string gnome_binding_list(bool add) {
     return list + "]";
 }
 
-bool install_gnome_binding(const Hotkey& hk, std::string& message) {
-    const std::string relocatable = std::string(kGnomeSchema) + ".custom-keybinding:" + kGnomeBindingPath;
-    const std::string command = "\"" + executable_path() + "\" --toggle";
+bool set_gnome_binding(const char* path, const char* name, const std::string& command, const Hotkey& hk) {
+    const std::string relocatable = std::string(kGnomeSchema) + ".custom-keybinding:" + path;
+    return run_command({"gsettings", "set", relocatable, "name", name}) == 0 &&
+           run_command({"gsettings", "set", relocatable, "command", command}) == 0 &&
+           run_command({"gsettings", "set", relocatable, "binding", gnome_accelerator(hk)}) == 0;
+}
+
+bool install_gnome_binding(const Hotkey& hk, const Hotkey& show_hide, std::string& message) {
+    const std::string exe = "\"" + executable_path() + "\"";
     const bool ok =
-        run_command({"gsettings", "set", relocatable, "name", "screen-ink"}) == 0 &&
-        run_command({"gsettings", "set", relocatable, "command", command}) == 0 &&
-        run_command({"gsettings", "set", relocatable, "binding", gnome_accelerator(hk)}) == 0 &&
+        set_gnome_binding(kGnomeBindingPath, "screen-ink", exe + " --toggle", hk) &&
+        set_gnome_binding(kGnomeShowHidePath, "screen-ink show/hide toolbar", exe + " --show-hide", show_hide) &&
         run_command({"gsettings", "set", kGnomeSchema, "custom-keybindings", gnome_binding_list(true)}) == 0;
-    message = ok ? "GNOME shortcut " + gnome_accelerator(hk) + " now runs `" + command + "`"
-                 : "could not set the GNOME custom shortcut with gsettings";
+    message = ok ? "GNOME shortcuts: " + gnome_accelerator(hk) + " runs `" + exe + " --toggle`, " +
+                       gnome_accelerator(show_hide) + " runs `" + exe + " --show-hide`"
+                 : "could not set the GNOME custom shortcuts with gsettings";
     return ok;
 }
 
@@ -201,11 +213,12 @@ std::string state_dir() {
     return dir;
 }
 
-bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press, std::string& error) {
+bool run_hotkey_loop(const std::vector<Hotkey>& hotkeys, const std::function<void(std::size_t)>& on_press,
+                     std::string& error) {
     if (is_wayland()) {
         error = "Wayland does not let applications grab global hotkeys. Run "
-                "`screen-ink --install` to bind it in your desktop's shortcut settings, "
-                "or bind a shortcut to `screen-ink --toggle` yourself";
+                "`screen-ink --install` to bind them in your desktop's shortcut settings, "
+                "or bind shortcuts to `screen-ink --toggle` and `screen-ink --show-hide` yourself";
         return false;
     }
 #ifdef SCREEN_INK_HAS_X11
@@ -214,75 +227,98 @@ bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press
         error = "cannot open the X display";
         return false;
     }
-    std::string sym_name = hotkey.key;
-    if (sym_name == "SPACE") {
-        sym_name = "space";
-    } else if (sym_name.size() == 1) {
-        sym_name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(sym_name[0])));
-    }
-    const KeySym sym = XStringToKeysym(sym_name.c_str());
-    const KeyCode code = (sym != NoSymbol) ? XKeysymToKeycode(dpy, sym) : 0;
-    if (code == 0) {
-        error = "unsupported key " + hotkey.key;
-        XCloseDisplay(dpy);
-        return false;
-    }
-    unsigned int mods = 0;
-    if (hotkey.mods & MOD_CTRL) mods |= ControlMask;
-    if (hotkey.mods & MOD_ALT) mods |= Mod1Mask;
-    if (hotkey.mods & MOD_SHIFT) mods |= ShiftMask;
-    if (hotkey.mods & MOD_SUPER) mods |= Mod4Mask;
-
+    struct Grab {
+        KeyCode code;
+        unsigned int mods;
+        std::size_t index;
+    };
+    std::vector<Grab> grabs;
     const Window root = DefaultRootWindow(dpy);
-    XErrorHandler old = XSetErrorHandler(&grab_error_handler);
-    // Also grab with Caps Lock / Num Lock on, which X counts as modifiers.
-    for (unsigned int extra : {0u, static_cast<unsigned>(LockMask), static_cast<unsigned>(Mod2Mask),
-                               static_cast<unsigned>(LockMask | Mod2Mask)}) {
-        XGrabKey(dpy, code, mods | extra, root, False, GrabModeAsync, GrabModeAsync);
-    }
-    XSync(dpy, False);
-    XSetErrorHandler(old);
-    if (g_grab_failed) {
-        error = "another application already uses this shortcut";
-        XCloseDisplay(dpy);
-        return false;
+    for (std::size_t i = 0; i < hotkeys.size(); ++i) {
+        const Hotkey& hotkey = hotkeys[i];
+        std::string sym_name = hotkey.key;
+        if (sym_name == "SPACE") {
+            sym_name = "space";
+        } else if (sym_name.size() == 1) {
+            sym_name[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(sym_name[0])));
+        }
+        const KeySym sym = XStringToKeysym(sym_name.c_str());
+        const KeyCode code = (sym != NoSymbol) ? XKeysymToKeycode(dpy, sym) : 0;
+        unsigned int mods = 0;
+        if (hotkey.mods & MOD_CTRL) mods |= ControlMask;
+        if (hotkey.mods & MOD_ALT) mods |= Mod1Mask;
+        if (hotkey.mods & MOD_SHIFT) mods |= ShiftMask;
+        if (hotkey.mods & MOD_SUPER) mods |= Mod4Mask;
+
+        std::string why;
+        if (code == 0) {
+            why = "unsupported key " + hotkey.key;
+        } else {
+            g_grab_failed = false;
+            XErrorHandler old = XSetErrorHandler(&grab_error_handler);
+            // Also grab with Caps Lock / Num Lock on, which X counts as modifiers.
+            for (unsigned int extra : {0u, static_cast<unsigned>(LockMask), static_cast<unsigned>(Mod2Mask),
+                                       static_cast<unsigned>(LockMask | Mod2Mask)}) {
+                XGrabKey(dpy, code, mods | extra, root, False, GrabModeAsync, GrabModeAsync);
+            }
+            XSync(dpy, False);
+            XSetErrorHandler(old);
+            if (!g_grab_failed) {
+                grabs.push_back({code, mods, i});
+                continue;
+            }
+            why = "another application already uses this shortcut";
+        }
+        if (i == 0) {
+            error = why;
+            XCloseDisplay(dpy);
+            return false;
+        }
+        std::cerr << "[screen-ink] Warning: shortcut " << (i + 1) << " not registered: " << why << "\n";
     }
     XSelectInput(dpy, root, KeyPressMask | KeyReleaseMask);
     // Holding the key auto-repeats; with detectable auto-repeat the repeats come
     // without releases, so only a press after a release counts.
     XkbSetDetectableAutoRepeat(dpy, True, nullptr);
-    bool held = false;
+    const unsigned int relevant = ControlMask | Mod1Mask | ShiftMask | Mod4Mask;
+    KeyCode held = 0;
     for (;;) {
         XEvent ev{};
         XNextEvent(dpy, &ev); // blocks until an event: no CPU while idle
-        if (ev.xkey.keycode != code) {
+        if (ev.type == KeyRelease) {
+            if (ev.xkey.keycode == held) held = 0;
             continue;
         }
-        if (ev.type == KeyPress && !held) {
-            held = true;
-            on_press();
-        } else if (ev.type == KeyRelease) {
-            held = false;
+        if (ev.type != KeyPress || ev.xkey.keycode == held) {
+            continue;
+        }
+        for (const Grab& g : grabs) {
+            if (g.code == ev.xkey.keycode && g.mods == (ev.xkey.state & relevant)) {
+                held = g.code;
+                on_press(g.index);
+                break;
+            }
         }
     }
 #else
-    (void)hotkey;
+    (void)hotkeys;
     (void)on_press;
     error = "built without X11 support";
     return false;
 #endif
 }
 
-bool install_autostart(const Hotkey& hotkey, const std::string& hotkey_text,
+bool install_autostart(const Hotkey& hotkey, const std::string& hotkey_text, const Hotkey& show_hide_hotkey,
                        bool& needs_start, std::string& message) {
     needs_start = false;
     if (is_wayland()) {
         if (gnome_available()) {
-            return install_gnome_binding(hotkey, message);
+            return install_gnome_binding(hotkey, show_hide_hotkey, message);
         }
         message = "Wayland does not let applications grab global hotkeys, and this is not GNOME. "
                   "Add a custom shortcut for " + hotkey_text + " in your desktop's keyboard "
-                  "settings that runs:\n    \"" + executable_path() + "\" --toggle";
+                  "settings that runs:\n    \"" + executable_path() + "\" --toggle\n"
+                  "and one that shows / hides the toolbar:\n    \"" + executable_path() + "\" --show-hide";
         return false;
     }
     const std::string path = autostart_path();
@@ -311,14 +347,17 @@ bool uninstall_autostart(std::string& message) {
     }
     std::string bindings;
     if (run_command({"gsettings", "get", kGnomeSchema, "custom-keybindings"}, &bindings) == 0 &&
-        bindings.find(kGnomeBindingPath) != std::string::npos) {
+        (bindings.find(kGnomeBindingPath) != std::string::npos ||
+         bindings.find(kGnomeShowHidePath) != std::string::npos)) {
         run_command({"gsettings", "set", kGnomeSchema, "custom-keybindings", gnome_binding_list(false)});
-        const std::string relocatable = std::string(kGnomeSchema) + ".custom-keybinding:" + kGnomeBindingPath;
-        for (const char* key : {"name", "command", "binding"}) {
-            run_command({"gsettings", "reset", relocatable, key});
+        for (const char* path : {kGnomeBindingPath, kGnomeShowHidePath}) {
+            const std::string relocatable = std::string(kGnomeSchema) + ".custom-keybinding:" + path;
+            for (const char* key : {"name", "command", "binding"}) {
+                run_command({"gsettings", "reset", relocatable, key});
+            }
         }
         if (!message.empty()) message += "; ";
-        message += "removed the GNOME custom shortcut";
+        message += "removed the GNOME custom shortcuts";
     }
     if (message.empty()) message = "nothing was installed";
     return true;

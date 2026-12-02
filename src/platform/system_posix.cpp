@@ -100,6 +100,8 @@ long locked_instance_pid(const std::string& path) {
     return pid;
 }
 
+void allow_foreground_handoff() {}
+
 void prepare_daemon_process() {
     // Overlays the daemon starts are reaped automatically when they exit.
     std::signal(SIGCHLD, SIG_IGN);

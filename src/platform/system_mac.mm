@@ -13,6 +13,7 @@
 #include <climits>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <unordered_map>
 
@@ -96,9 +97,14 @@ std::string gui_domain() {
     return "gui/" + std::to_string(static_cast<long>(getuid()));
 }
 
-OSStatus hotkey_handler(EventHandlerCallRef, EventRef, void* userdata) {
-    const auto* cb = static_cast<const std::function<void()>*>(userdata);
-    if (cb && *cb) (*cb)();
+OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void* userdata) {
+    const auto* cb = static_cast<const std::function<void(std::size_t)>*>(userdata);
+    EventHotKeyID id{};
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr, sizeof(id), nullptr,
+                          &id) != noErr || id.id == 0) {
+        return noErr;
+    }
+    if (cb && *cb) (*cb)(static_cast<std::size_t>(id.id - 1));
     return noErr;
 }
 
@@ -129,18 +135,8 @@ std::string state_dir() {
     return dir;
 }
 
-bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press, std::string& error) {
-    const int code = carbon_key_code(hotkey.key);
-    if (code < 0) {
-        error = "unsupported key " + hotkey.key;
-        return false;
-    }
-    UInt32 mods = 0;
-    if (hotkey.mods & MOD_CTRL) mods |= controlKey;
-    if (hotkey.mods & MOD_ALT) mods |= optionKey;
-    if (hotkey.mods & MOD_SHIFT) mods |= shiftKey;
-    if (hotkey.mods & MOD_SUPER) mods |= cmdKey;
-
+bool run_hotkey_loop(const std::vector<Hotkey>& hotkeys, const std::function<void(std::size_t)>& on_press,
+                     std::string& error) {
     @autoreleasepool {
         // A background app: no Dock icon, no menu bar. Carbon hot keys need no
         // Accessibility permission and wake the run loop only on a press.
@@ -148,24 +144,42 @@ bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
         EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
-        auto* cb = const_cast<std::function<void()>*>(&on_press);
+        auto* cb = const_cast<std::function<void(std::size_t)>*>(&on_press);
         InstallEventHandler(GetApplicationEventTarget(), &hotkey_handler, 1, &spec, cb, nullptr);
 
-        EventHotKeyRef ref = nullptr;
-        const EventHotKeyID id{'SInk', 1};
-        const OSStatus st = RegisterEventHotKey(static_cast<UInt32>(code), mods, id,
-                                                GetApplicationEventTarget(), 0, &ref);
-        if (st != noErr) {
-            error = "RegisterEventHotKey failed (" + std::to_string(st) +
-                    "); another app may already use this shortcut";
-            return false;
+        for (std::size_t i = 0; i < hotkeys.size(); ++i) {
+            const Hotkey& hotkey = hotkeys[i];
+            const int code = carbon_key_code(hotkey.key);
+            UInt32 mods = 0;
+            if (hotkey.mods & MOD_CTRL) mods |= controlKey;
+            if (hotkey.mods & MOD_ALT) mods |= optionKey;
+            if (hotkey.mods & MOD_SHIFT) mods |= shiftKey;
+            if (hotkey.mods & MOD_SUPER) mods |= cmdKey;
+
+            std::string why;
+            if (code < 0) {
+                why = "unsupported key " + hotkey.key;
+            } else {
+                EventHotKeyRef ref = nullptr;
+                const EventHotKeyID id{'SInk', static_cast<UInt32>(i + 1)};
+                const OSStatus st = RegisterEventHotKey(static_cast<UInt32>(code), mods, id,
+                                                        GetApplicationEventTarget(), 0, &ref);
+                if (st == noErr) continue;
+                why = "RegisterEventHotKey failed (" + std::to_string(st) +
+                      "); another app may already use this shortcut";
+            }
+            if (i == 0) {
+                error = why;
+                return false;
+            }
+            std::cerr << "[screen-ink] Warning: shortcut " << (i + 1) << " not registered: " << why << "\n";
         }
         [NSApp run];
     }
     return true;
 }
 
-bool install_autostart(const Hotkey&, const std::string& hotkey_text,
+bool install_autostart(const Hotkey&, const std::string& hotkey_text, const Hotkey&,
                        bool& needs_start, std::string& message) {
     needs_start = false;
     const std::string exe = executable_path();

@@ -17,7 +17,13 @@ std::optional<sys::Hotkey> parse_hotkey(const std::string& text);
 // Canonical text for a hotkey, e.g. "Ctrl+Shift+F4" or "Cmd+F4".
 std::string format_hotkey(const sys::Hotkey& hotkey);
 
-// Quits a running overlay if there is one, else starts one. Returns an exit code.
+// The shortcut that shows / hides the toolbar of a running overlay: the
+// start/quit hotkey plus Shift (plus Alt instead if it already has Shift),
+// e.g. Cmd+F4 -> Cmd+Shift+F4.
+sys::Hotkey show_hide_hotkey(const sys::Hotkey& start_quit);
+
+// One press of the start/quit hotkey: quits the running overlay, or starts one
+// if none is running. Returns an exit code.
 int toggle_overlay();
 // Runs the hotkey daemon (blocks). Returns an exit code.
 int run_daemon(const std::string& hotkey_text);

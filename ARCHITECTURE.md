@@ -11,19 +11,20 @@
 ## Application State Machine
 
 ```text
-  start/quit hotkey (daemon) --> process starts in [OVERLAY_DRAW] ... hotkey again: process exits
+  hotkey, not running --> process starts in [OVERLAY_DRAW]
+  hotkey in [OVERLAY_DRAW] / [ZOOM_INSPECT] --> process exits
 
-  [OVERLAY_DRAW] ---(Escape / Tab / Ctrl+Alt+D)---> [PASSTHROUGH]  (toolbar hidden, drawings stay)
-       ^  <------------(Tab / Ctrl+Alt+D)------------'
+  [OVERLAY_DRAW] ---(Escape)---> [PASSTHROUGH]  (toolbar hidden, drawings stay, input goes to other apps)
+       ^  <---(show/hide hotkey)---'   (start/quit hotkey + Shift)
        |
-       +--(Mouse Wheel Up / Ctrl+Alt+Z)--> [ZOOM_INSPECT] --(Escape / Ctrl+Alt+Z)--> [OVERLAY_DRAW]
+       +--(Mouse Wheel Up / Ctrl+=)--> [ZOOM_INSPECT] --(Escape / Ctrl+0)--> [OVERLAY_DRAW]
 ```
 
 `HIDDEN` is only the state before the first overlay is shown.
 
 ## Processes
 
-- **Hotkey daemon** (`screen-ink --daemon`, started at login after `make install`): no SDL, windows or GL. It registers the start/quit hotkey with the OS and blocks in the OS wait (`GetMessage` / `[NSApp run]` / `XNextEvent`), so it costs no CPU while idle. On a press it asks a running overlay to quit over IPC (`--quit`); if none answers it starts `screen-ink --show` detached. A lock file holding its pid (`daemon.pid` in the state directory) keeps it single-instance and lets `--install`/`--uninstall` stop it.
+- **Hotkey daemon** (`screen-ink --daemon`, started at login after `make install`): no SDL, windows or GL. It registers the start/quit hotkey and the show/hide hotkey (the same plus Shift, or plus Alt if it already has Shift) with the OS and blocks in the OS wait (`GetMessage` / `[NSApp run]` / `XNextEvent`), so it costs no CPU while idle. On a start/quit press it sends `--quit` to a running overlay over IPC; if none answers it starts `screen-ink --show` detached. On a show/hide press it sends `--show-hide`, which toggles the toolbar (`PASSTHROUGH` <-> `OVERLAY_DRAW`). (On Windows it first calls `AllowSetForegroundWindow` so the overlay may take focus.) A lock file holding its pid (`daemon.pid` in the state directory) keeps it single-instance and lets `--install`/`--uninstall` stop it.
 - **Overlay** (`screen-ink` / `--show`): the drawing app below. Quits on the IPC `--quit` command, the tray's Quit, or a window close request.
 - `screen-ink --toggle` does what one hotkey press does, for binding in desktop shortcut settings (needed on Wayland).
 
@@ -44,7 +45,7 @@
 
 ### Core (`src/core/`)
 - `camera.hpp` / `camera.cpp`: `Camera2D` managing normalized `[0.0, 1.0]` world space, `screen_to_world`, `world_to_screen`, and cursor-anchored zoom/pan clamping.
-- `canvas.hpp` / `canvas.cpp`: Stroke storage in normalized desktop coordinates and undo/redo command history (`Ctrl+Z` / `Ctrl+Y` / `C`).
+- `canvas.hpp` / `canvas.cpp`: Stroke storage in normalized desktop coordinates and undo/redo command history (`Ctrl+Z` / `Ctrl+R` / `C`).
 - `geometry.hpp` / `geometry.cpp`: Point distance filtering, Catmull-Rom spline subdivision, and triangle-strip ribbon tessellation for pen, highlighter, arrow, and rectangle primitives.
 
 ### Rendering (`src/render/`)
@@ -62,15 +63,15 @@
 1. **Linux (`platform_linux.cpp`)**
    - Detects `WAYLAND_DISPLAY` vs `DISPLAY`.
    - **Wayland:** `wl_surface_set_input_region` for click-through, `wlr-screencopy` / PipeWire portal capture, and UNIX domain socket (`/tmp/screen-ink.sock`) CLI trigger (`--toggle`, `--zoom`).
-   - **X11 fallback:** `XShapeCombineRectangles` for click-through, `XGrabKey` for hotkeys, and `XShmGetImage` for screen capture.
+   - **X11 fallback:** `XShapeCombineRectangles` for click-through and `XShmGetImage` for screen capture.
 2. **Windows (`platform_win.cpp`)**
    - Overlays are per-pixel-alpha layered windows (`WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`). The renderer draws off-screen and the frame is presented with `UpdateLayeredWindow` (`IPlatform::begin_cpu_frame` / `end_cpu_frame`). A GL window made transparent with DWM blur-behind is not used, because on some multi-monitor AMD setups it is shown solid black, and a window exactly covering a monitor is promoted to "fullscreen" and loses transparency.
    - `WS_EX_TRANSPARENT` toggling for click-through. In draw mode the background alpha is 1/255 so the invisible overlay still receives clicks.
-   - `RegisterHotKey` for global hotkeys.
+   - Named pipe for CLI commands (`--show-hide`, `--quit`, `--zoom`).
    - GDI `BitBlt` of the selected monitor for the zoom snapshot, with D3D11 `IDXGIOutputDuplication` (on the matching adapter/output) as a fallback.
 3. **macOS (`platform_mac.mm`)**
    - Compiled with `-ObjC++ -fobjc-arc`.
    - `NSScreenSaverWindowLevel`; click-through via `SDL_SetWindowShape` with a fully transparent shape (SDL re-derives `ignoresMouseEvents` from the shape on every mouse move over a transparent window, so setting the flag alone does not stick), and keyboard focus handed back to the previously frontmost app.
-   - Passive `CGEventTapCreate` for global hotkeys; UNIX domain socket in `$TMPDIR` for CLI commands (`--quit`, `--zoom`).
+   - UNIX domain socket in `$TMPDIR` for CLI commands (`--show-hide`, `--quit`, `--zoom`). No event tap, so no Accessibility permission is needed.
    - `ScreenCaptureKit`: `SCScreenshotManager` for the zoom/screenshot snapshot of the monitor under the window (excluding this app's own windows), `SCStream` for live capture.
    - Daemon: Carbon `RegisterEventHotKey` (no Accessibility permission needed) under an `NSApplication` with the Prohibited activation policy (no Dock icon); LaunchAgent for login.

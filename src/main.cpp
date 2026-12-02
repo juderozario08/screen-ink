@@ -28,6 +28,8 @@ namespace {
 
 void print_help(const char* argv0) {
     const std::string hk = sys::default_hotkey_text();
+    std::string show_hide = hk;
+    if (auto parsed = parse_hotkey(hk)) show_hide = format_hotkey(show_hide_hotkey(*parsed));
     std::cout
         << "screen-ink - Cross-platform desktop screen annotation & live zoom utility\n\n"
         << "Usage: " << (argv0 ? argv0 : "screen-ink") << " [OPTIONS]\n\n"
@@ -39,29 +41,32 @@ void print_help(const char* argv0) {
         << "  --install        Start the daemon at login and now (asks for the hotkey\n"
         << "                   unless --hotkey is given)\n"
         << "  --uninstall      Remove the login entry and stop the daemon\n"
+        << "  --show-hide      Show / hide the toolbar of a running overlay\n"
         << "  --zoom           Toggle zoom inspection on a running overlay\n"
         << "  --self-test      Run headless sanity checks and exit\n"
         << "  --help, -h       Show this help message and exit\n\n"
-        << "Global hotkeys:\n"
+        << "Global hotkeys (with the daemon running; set with --install --hotkey KEYS):\n"
         << "  " << hk << std::string(hk.size() < 17 ? 17 - hk.size() : 1, ' ')
-        << "Start / quit screen-ink (with the daemon running)\n"
-        << "  Ctrl+Alt+D       Show the toolbar again after Esc\n"
-        << "  Ctrl+Alt+Z       Toggle ZOOM_INSPECT mode\n\n"
-        << "In the overlay:\n"
-        << "  Escape           Exit zoom, else hide the toolbar; drawings stay on screen\n"
-        << "                   and clicks go through to the windows below\n"
-        << "  Tab              Toggle click-through (toolbar hidden while on)\n"
+        << "Start screen-ink, or quit it if it is running\n"
+        << "  " << show_hide << std::string(show_hide.size() < 17 ? 17 - show_hide.size() : 1, ' ')
+        << "Show the toolbar after Esc hid it (or hide it)\n\n"
+        << "In the overlay (Cmd works as Ctrl on macOS):\n"
+        << "  Escape           Close the shortcuts list / exit zoom / hide the toolbar\n"
+        << "                   (drawings stay on screen, clicks and typing go to your apps)\n"
+        << "  I or ?           Show / hide the keyboard shortcuts (or the info button)\n"
         << "  P                Screenshot of the monitor under the mouse, with drawings,\n"
         << "                   saved to your Pictures folder\n"
         << "  C                Clear all drawings on every monitor\n"
         << "  Delete           Clear the monitor under the mouse\n"
-        << "  Ctrl+Z / Ctrl+Y  Undo / Redo (Ctrl+Shift+Z also redoes)\n"
+        << "  Ctrl+Z           Undo\n"
+        << "  Ctrl+R           Redo (Ctrl+Y and Ctrl+Shift+Z also redo)\n"
         << "  1                Pen          2 / H  Highlighter\n"
         << "  3 / L            Line         4 / A  Arrow\n"
         << "  5 / R            Rectangle    6 / O  Ellipse\n"
         << "  [ and ]          Previous / next colour (or click a swatch)\n"
         << "  W                Cycle stroke width\n"
         << "  Mouse Wheel      Zoom in/out on that monitor (1.0x - 16.0x)\n"
+        << "  Ctrl+= / Ctrl+-  Zoom in/out;  Ctrl+0  back to normal size\n"
         << "  Middle Mouse     Pan while zoomed\n\n"
         << "The overlay covers every monitor; the toolbar follows the mouse.\n";
 }
@@ -246,7 +251,10 @@ struct Overlay {
 class Application {
 public:
     // The start/quit hotkey, shown in the shortcuts panel.
-    explicit Application(std::string quit_hotkey) : quit_hotkey_(std::move(quit_hotkey)) {}
+    explicit Application(std::string quit_hotkey) : quit_hotkey_(std::move(quit_hotkey)) {
+        show_hide_hotkey_ = quit_hotkey_;
+        if (auto hk = parse_hotkey(quit_hotkey_)) show_hide_hotkey_ = format_hotkey(show_hide_hotkey(*hk));
+    }
 
     int run() {
         platform_ = create_platform();
@@ -379,7 +387,15 @@ private:
             }
             glad_loaded_ = true;
         }
+#ifdef __APPLE__
+        // No vsync wait on macOS: the window server already composites at the
+        // display's refresh, so waiting for vsync in the app only queues frames and
+        // makes strokes trail the cursor. Frames are drawn only when something
+        // changed (driven by mouse input), so this doesn't spin.
+        SDL_GL_SetSwapInterval(0);
+#else
         SDL_GL_SetSwapInterval(1);
+#endif
         if (!o->renderer.init(base_path_)) {
             std::cerr << "[screen-ink] GLRenderer::init failed\n";
             return nullptr;
@@ -565,6 +581,7 @@ private:
         }
 
         state_.mode = next_mode;
+        state_.hovered_button = -1;
         for (auto& o : overlays_) {
             if (next_mode == AppMode::ZOOM_INSPECT && o.get() == active_) {
                 continue; // set up below
@@ -611,21 +628,23 @@ private:
 
     // Rows of the shortcuts panel (info button / I / ?).
     std::vector<std::pair<std::string, std::string>> help_lines() const {
-        const std::string ctrl_alt = std::string("Ctrl+") + sys::alt_key_name() + "+";
+        const std::string mod = std::string(sys::super_key_name()) == "Cmd" ? "Cmd" : "Ctrl";
         return {
             {"Esc", "Hide the toolbar - drawings stay, use your computer"},
-            {ctrl_alt + "D", "Show the toolbar again"},
-            {quit_hotkey_, "Quit screen-ink (clears all drawings)"},
+            {show_hide_hotkey_, "Show the toolbar again (or hide it)"},
+            {quit_hotkey_, "Quit screen-ink (drawings are gone)"},
             {"P", "Screenshot this monitor to Pictures"},
             {"C", "Clear all drawings"},
             {"Delete", "Clear this monitor"},
-            {"Ctrl+Z / Ctrl+Y", "Undo / redo"},
+            {mod + "+Z", "Undo"},
+            {mod + "+R", "Redo"},
             {"1  2  3  4  5  6", "Pen, highlighter, line, arrow, rectangle, ellipse"},
             {"H  L  A  R  O", "Highlighter, line, arrow, rectangle, ellipse"},
             {"[  ]", "Previous / next colour"},
             {"W", "Stroke width"},
-            {"Tab", "Click-through on / off"},
-            {"Mouse wheel", "Zoom in / out (" + ctrl_alt + "Z also toggles)"},
+            {"Mouse wheel", "Zoom in / out at the mouse"},
+            {mod + "+=  /  " + mod + "+-", "Zoom in / out"},
+            {mod + "+0", "Back to normal size"},
             {"Middle drag", "Pan while zoomed"},
             {"I  or  ?", "Show / hide this list"},
         };
@@ -711,9 +730,11 @@ private:
     void handle_hotkey_action(HotkeyAction act) {
         switch (act) {
             case HotkeyAction::TOGGLE_DRAW:
-                // Hiding the toolbar keeps the drawings up (click-through);
-                // quitting is the start/quit hotkey's job.
-                enter_mode(state_.mode == AppMode::OVERLAY_DRAW ? AppMode::PASSTHROUGH : AppMode::OVERLAY_DRAW);
+                // The show/hide hotkey: hiding keeps the drawings up
+                // (click-through); quitting is the start/quit hotkey's job.
+                enter_mode(state_.mode == AppMode::OVERLAY_DRAW || state_.mode == AppMode::ZOOM_INSPECT
+                               ? AppMode::PASSTHROUGH
+                               : AppMode::OVERLAY_DRAW);
                 break;
             case HotkeyAction::TOGGLE_ZOOM:
                 if (state_.mode == AppMode::ZOOM_INSPECT) {
@@ -721,13 +742,6 @@ private:
                 } else {
                     if (state_.mode == AppMode::HIDDEN) set_active(overlay_under_mouse());
                     enter_mode(AppMode::ZOOM_INSPECT);
-                }
-                break;
-            case HotkeyAction::TOGGLE_PIN:
-                if (state_.mode == AppMode::OVERLAY_DRAW) {
-                    enter_mode(AppMode::PASSTHROUGH);
-                } else if (state_.mode == AppMode::PASSTHROUGH) {
-                    enter_mode(AppMode::OVERLAY_DRAW);
                 }
                 break;
             case HotkeyAction::ESCAPE:
@@ -776,10 +790,10 @@ private:
             }
         };
 
-        add_item("Show / Hide Toolbar (Ctrl+Alt+D)", [](void* userdata, SDL_TrayEntry*) {
+        add_item("Show / Hide Toolbar", [](void* userdata, SDL_TrayEntry*) {
             static_cast<Application*>(userdata)->handle_hotkey_action(HotkeyAction::TOGGLE_DRAW);
         });
-        add_item("Toggle Zoom (Ctrl+Alt+Z)", [](void* userdata, SDL_TrayEntry*) {
+        add_item("Toggle Zoom", [](void* userdata, SDL_TrayEntry*) {
             static_cast<Application*>(userdata)->handle_hotkey_action(HotkeyAction::TOGGLE_ZOOM);
         });
         add_item("Keyboard Shortcuts (I)", [](void* userdata, SDL_TrayEntry*) {
@@ -833,6 +847,11 @@ private:
                 platform_->end_cpu_frame(o->window.get());
             } else {
                 SDL_GL_SwapWindow(o->window.get());
+#ifdef __APPLE__
+                // Don't let the driver queue frames ahead of the GPU: each frame
+                // then shows the newest mouse position instead of an old one.
+                glFinish();
+#endif
             }
             o->dirty = false;
             rendered = true;
@@ -851,6 +870,20 @@ private:
         return {wx * sx, wy * sy};
     }
 
+    // Keyboard zoom (Ctrl/Cmd + = / -), anchored at the mouse like the wheel.
+    void zoom_by(float factor) {
+        if (active_ == nullptr || state_.is_drawing) {
+            return;
+        }
+        if (factor > 1.0f && state_.mode == AppMode::OVERLAY_DRAW) {
+            enter_mode(AppMode::ZOOM_INSPECT);
+        }
+        if (state_.mode == AppMode::ZOOM_INSPECT && active_ == zoom_) {
+            zoom_->camera.zoom_at(state_.mouse_px, factor);
+            zoom_->dirty = true;
+        }
+    }
+
     void select_tool(ToolType tool) {
         state_.active_tool = tool;
         if (active_ != nullptr) active_->dirty = true;
@@ -858,18 +891,24 @@ private:
 
     void handle_key(const SDL_KeyboardEvent& key_ev) {
         const SDL_Keycode key = key_ev.key;
-        const bool ctrl = (key_ev.mod & SDL_KMOD_CTRL) != 0;
+        // Ctrl, or Cmd on macOS (GUI is the Windows/Super key elsewhere, whose
+        // combinations the OS mostly keeps for itself).
+        const bool ctrl = (key_ev.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
         const bool shift = (key_ev.mod & SDL_KMOD_SHIFT) != 0;
         Overlay* o = active_;
 
-        if (key == SDLK_TAB) {
-            handle_hotkey_action(HotkeyAction::TOGGLE_PIN);
-        } else if (key == SDLK_ESCAPE) {
+        if (key == SDLK_ESCAPE) {
             handle_hotkey_action(HotkeyAction::ESCAPE);
-        } else if (ctrl && (key == SDLK_Y || (key == SDLK_Z && shift))) {
+        } else if (ctrl && (key == SDLK_R || key == SDLK_Y || (key == SDLK_Z && shift))) {
             if (o != nullptr && o->canvas.redo()) o->dirty = true;
         } else if (ctrl && key == SDLK_Z) {
             if (o != nullptr && o->canvas.undo()) o->dirty = true;
+        } else if (ctrl && (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS)) {
+            zoom_by(1.25f);
+        } else if (ctrl && (key == SDLK_MINUS || key == SDLK_KP_MINUS)) {
+            zoom_by(1.0f / 1.25f);
+        } else if (ctrl && (key == SDLK_0 || key == SDLK_KP_0)) {
+            if (state_.mode == AppMode::ZOOM_INSPECT) enter_mode(AppMode::OVERLAY_DRAW);
         } else if (ctrl) {
             return;
         } else if (key == SDLK_I || key == SDLK_QUESTION || (key == SDLK_SLASH && shift)) {
@@ -944,6 +983,23 @@ private:
         }
     }
 
+    // Which toolbar button the mouse is over (for its tooltip); redraws only
+    // when that changes.
+    void update_hover(Overlay& o) {
+        int hovered = -1;
+        if (&o == active_ && !state_.is_drawing && !state_.is_panning &&
+            (state_.mode == AppMode::OVERLAY_DRAW || state_.mode == AppMode::ZOOM_INSPECT)) {
+            hovered = hud_.button_at(state_.mouse_px, o.camera.viewport_size);
+        }
+        set_hovered(hovered);
+    }
+
+    void set_hovered(int hovered) {
+        if (state_.hovered_button == hovered) return;
+        state_.hovered_button = hovered;
+        if (active_ != nullptr) active_->dirty = true;
+    }
+
     void process_events() {
         SDL_Event ev{};
         while (SDL_PollEvent(&ev)) {
@@ -959,6 +1015,10 @@ private:
                 case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
                 case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
                     sync_overlays();
+                    break;
+
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                    set_hovered(-1);
                     break;
 
                 case SDL_EVENT_WINDOW_RESIZED:
@@ -990,6 +1050,7 @@ private:
                     if (o == nullptr) break;
                     if (!state_.is_drawing && !state_.is_panning) set_active(o);
                     state_.mouse_px = window_to_pixel_coords(*o, ev.motion.x, ev.motion.y);
+                    update_hover(*o);
                     if (state_.is_panning && o == zoom_) {
                         glm::vec2 delta = state_.mouse_px - state_.last_pan_px;
                         state_.last_pan_px = state_.mouse_px;
@@ -1052,6 +1113,7 @@ private:
     Overlay* zoom_ = nullptr;       // monitor being zoomed, in ZOOM_INSPECT
     Overlay* drawing_on_ = nullptr; // monitor with the stroke in progress
     std::string quit_hotkey_;
+    std::string show_hide_hotkey_;
     UniqueSurface tray_icon_;
     UniqueTray tray_;
     HudBar hud_;
@@ -1074,7 +1136,7 @@ int main(int argc, char** argv) {
         if (arg == "--self-test") {
             return screen_ink::run_self_test();
         }
-        if (arg == "--zoom") {
+        if (arg == "--zoom" || arg == "--show-hide") {
             auto platform = screen_ink::create_platform();
             if (platform && platform->send_cli_command(arg)) {
                 std::cout << "Sent " << arg << " to running screen-ink instance.\n";

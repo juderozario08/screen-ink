@@ -20,7 +20,7 @@ The `Makefile` at the repository root is a thin wrapper around CMake:
 make            # Configure (first time only) and build, in parallel on all cores
 make run        # Build if needed, then start with the drawing overlay showing (--show)
 make install    # Build, then install the start/quit hotkey daemon (asks for the hotkey)
-make install HOTKEY=Ctrl+Alt+P   # ...same, without asking
+make install HOTKEY=Ctrl+Shift+F9   # ...same, without asking
 make uninstall  # Remove the hotkey daemon and its login entry
 make test       # Build if needed, then run the CTest suite in parallel
 make rebuild    # Clean, then build

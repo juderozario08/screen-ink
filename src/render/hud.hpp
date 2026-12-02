@@ -54,6 +54,8 @@ public:
     glm::vec4 bar_rect(const glm::vec2& viewport_size) const;
 
     bool hit_test_bar(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const;
+    // Index (into compute_buttons) of the button under the mouse, or -1.
+    int button_at(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const;
 
     // Applies tool/colour/width changes to `state`; returns what was clicked so the
     // caller can handle actions that affect the app or canvas (pin, clear).
@@ -65,6 +67,8 @@ public:
                                             const glm::vec2& viewport_size) const;
 
 private:
+    void append_tooltip(std::vector<HudDrawCmd>& cmds, const HudButton& button,
+                        const glm::vec2& viewport_size) const;
     void append_help_panel(std::vector<HudDrawCmd>& cmds, const glm::vec2& viewport_size) const;
 
     std::vector<std::pair<std::string, std::string>> help_lines_;

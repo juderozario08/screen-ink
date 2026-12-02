@@ -4,6 +4,7 @@
 // stopping processes, and starting the daemon at login. Implemented per OS in
 // system_win.cpp, system_mac.mm and system_linux.cpp (+ system_posix.cpp).
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -41,6 +42,9 @@ long spawn_self_detached(const std::vector<std::string>& args);
 bool process_alive(long pid);
 // Asks the process to exit (SIGTERM; TerminateProcess on Windows).
 bool terminate_process(long pid);
+// Lets the next process this one starts or signals take the foreground
+// (Windows only restricts this; no-op elsewhere).
+void allow_foreground_handoff();
 
 // Takes an exclusive, process-lifetime lock on `path` and writes this process's
 // id into it. False if another live process holds it.
@@ -49,21 +53,23 @@ bool acquire_instance_lock(const std::string& path);
 // running, else 0.
 long locked_instance_pid(const std::string& path);
 
-// Registers `hotkey` system-wide and blocks forever, calling `on_press` on the
-// calling thread each time it is pressed, without polling (zero CPU while idle).
-// Returns false with `error` set if the hotkey cannot be registered.
-bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press, std::string& error);
+// Registers `hotkeys` system-wide and blocks forever, calling `on_press(i)` on
+// the calling thread each time hotkeys[i] is pressed, without polling (zero CPU
+// while idle). Returns false with `error` set if hotkeys[0] cannot be
+// registered; the others are optional (a warning is printed if one fails).
+bool run_hotkey_loop(const std::vector<Hotkey>& hotkeys, const std::function<void(std::size_t)>& on_press,
+                     std::string& error);
 
 // Called once at daemon start: detaches from the console it was started from
 // and makes exited children clean themselves up.
 void prepare_daemon_process();
 
 // Makes `<exe> --daemon --hotkey <text>` start at login (or, where a daemon can't
-// grab keys, such as Wayland, binds the hotkey to `<exe> --toggle` in the
-// desktop's own shortcut settings). `needs_start` is set when the caller should
+// grab keys, such as Wayland, binds `hotkey` to `<exe> --toggle` and
+// `show_hide_hotkey` to `<exe> --show-hide` in the desktop's own shortcut settings). `needs_start` is set when the caller should
 // also start the daemon now (it isn't, e.g., when launchd already started it).
 // `message` describes what was done.
-bool install_autostart(const Hotkey& hotkey, const std::string& hotkey_text,
+bool install_autostart(const Hotkey& hotkey, const std::string& hotkey_text, const Hotkey& show_hide_hotkey,
                        bool& needs_start, std::string& message);
 bool uninstall_autostart(std::string& message);
 

@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <cstdlib>
+#include <iostream>
 #include <string>
 
 namespace screen_ink::sys {
@@ -18,7 +19,7 @@ namespace {
 
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"screen-ink";
-constexpr int kHotkeyId = 1;
+constexpr int kFirstHotkeyId = 1;
 
 std::wstring widen(const std::string& s) {
     if (s.empty()) return {};
@@ -177,30 +178,47 @@ long locked_instance_pid(const std::string& path) {
     return n > 0 ? std::strtol(buf, nullptr, 10) : 0;
 }
 
-bool run_hotkey_loop(const Hotkey& hotkey, const std::function<void()>& on_press, std::string& error) {
-    const UINT vk = virtual_key(hotkey.key);
-    if (vk == 0) {
-        error = "unsupported key " + hotkey.key;
-        return false;
-    }
-    UINT mods = MOD_NOREPEAT;
-    if (hotkey.mods & MOD_CTRL) mods |= MOD_CONTROL;
-    if (hotkey.mods & MOD_ALT) mods |= MOD_ALT;
-    if (hotkey.mods & MOD_SHIFT) mods |= MOD_SHIFT;
-    if (hotkey.mods & MOD_SUPER) mods |= MOD_WIN;
-    if (!RegisterHotKey(nullptr, kHotkeyId, mods, vk)) {
-        error = "RegisterHotKey failed; another application (or Windows) already uses this shortcut";
-        return false;
+bool run_hotkey_loop(const std::vector<Hotkey>& hotkeys, const std::function<void(std::size_t)>& on_press,
+                     std::string& error) {
+    std::vector<int> registered;
+    for (std::size_t i = 0; i < hotkeys.size(); ++i) {
+        const Hotkey& hotkey = hotkeys[i];
+        const int id = kFirstHotkeyId + static_cast<int>(i);
+        const UINT vk = virtual_key(hotkey.key);
+        UINT mods = MOD_NOREPEAT;
+        if (hotkey.mods & MOD_CTRL) mods |= MOD_CONTROL;
+        if (hotkey.mods & MOD_ALT) mods |= MOD_ALT;
+        if (hotkey.mods & MOD_SHIFT) mods |= MOD_SHIFT;
+        if (hotkey.mods & MOD_SUPER) mods |= MOD_WIN;
+        if (vk != 0 && RegisterHotKey(nullptr, id, mods, vk)) {
+            registered.push_back(id);
+            continue;
+        }
+        const std::string why = vk == 0 ? "unsupported key " + hotkey.key
+                                         : "RegisterHotKey failed; another application (or Windows) "
+                                           "already uses this shortcut";
+        if (i == 0) {
+            error = why;
+            return false;
+        }
+        std::cerr << "[screen-ink] Warning: shortcut " << (i + 1) << " not registered: " << why << "\n";
     }
     MSG msg{};
     // GetMessage sleeps until a message arrives: no CPU while idle.
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_HOTKEY && msg.wParam == kHotkeyId) {
-            on_press();
+        if (msg.message == WM_HOTKEY) {
+            const int id = static_cast<int>(msg.wParam);
+            if (id >= kFirstHotkeyId && id < kFirstHotkeyId + static_cast<int>(hotkeys.size())) {
+                on_press(static_cast<std::size_t>(id - kFirstHotkeyId));
+            }
         }
     }
-    UnregisterHotKey(nullptr, kHotkeyId);
+    for (int id : registered) UnregisterHotKey(nullptr, id);
     return true;
+}
+
+void allow_foreground_handoff() {
+    AllowSetForegroundWindow(ASFW_ANY);
 }
 
 void prepare_daemon_process() {
@@ -209,7 +227,7 @@ void prepare_daemon_process() {
     FreeConsole();
 }
 
-bool install_autostart(const Hotkey&, const std::string& hotkey_text,
+bool install_autostart(const Hotkey&, const std::string& hotkey_text, const Hotkey&,
                        bool& needs_start, std::string& message) {
     needs_start = false;
     const std::wstring cmd = command_line({"--daemon", "--hotkey", hotkey_text});

@@ -96,6 +96,7 @@ struct AppState {
     bool show_help = false; // keyboard shortcuts panel (info button / I / ?)
     bool is_drawing = false;
     bool is_panning = false;
+    int hovered_button = -1; // toolbar button under the mouse (its tooltip shows), or -1
 
     glm::vec2 mouse_px{0.0f, 0.0f};
     glm::vec2 last_pan_px{0.0f, 0.0f};

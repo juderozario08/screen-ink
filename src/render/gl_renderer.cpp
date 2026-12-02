@@ -213,6 +213,14 @@ bool GLRenderer::init(const std::string& base_path) {
     if (!quad_prog_.load_from_files(qv, qf) || !stroke_prog_.load_from_files(sv, sf)) {
         return false;
     }
+    const GLuint sp = stroke_prog_.id();
+    su_.pan = glGetUniformLocation(sp, "u_pan");
+    su_.zoom = glGetUniformLocation(sp, "u_zoom");
+    su_.viewport_size = glGetUniformLocation(sp, "u_viewport_size");
+    su_.half_width = glGetUniformLocation(sp, "u_half_width");
+    su_.screen_space = glGetUniformLocation(sp, "u_screen_space");
+    su_.color = glGetUniformLocation(sp, "u_color");
+    su_.aa_enabled = glGetUniformLocation(sp, "u_aa_enabled");
 
     // Fullscreen quad: NDC pos (top-left to bottom-right) paired with top-down UVs [0,1]
     const float quad_vertices[] = {
@@ -381,29 +389,45 @@ void GLRenderer::draw_ribbon(const std::vector<StrokeVertex>& vertices,
     if (vertices.size() < 3) {
         return;
     }
+    batch_draws_.push_back({static_cast<GLint>(batch_vertices_.size()), static_cast<GLsizei>(vertices.size()),
+                            color, half_width, pan, zoom, viewport_size, screen_space, aa_enabled});
+    batch_vertices_.insert(batch_vertices_.end(), vertices.begin(), vertices.end());
+}
 
-    const std::size_t bytes = vertices.size() * sizeof(StrokeVertex);
+void GLRenderer::flush_ribbons() {
+    if (batch_draws_.empty()) {
+        batch_vertices_.clear();
+        return;
+    }
+    const std::size_t bytes = batch_vertices_.size() * sizeof(StrokeVertex);
     glBindVertexArray(stroke_vao_.id());
     glBindBuffer(GL_ARRAY_BUFFER, stroke_vbo_.id());
     if (bytes > stroke_vbo_capacity_) {
         stroke_vbo_capacity_ = bytes * 2;
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(stroke_vbo_capacity_), nullptr, GL_DYNAMIC_DRAW);
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes), vertices.data());
+    // Orphan the old storage (the driver hands out fresh memory instead of
+    // waiting for the GPU to finish with it), then upload the whole frame once.
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(stroke_vbo_capacity_), nullptr, GL_STREAM_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes), batch_vertices_.data());
 
     glUseProgram(stroke_prog_.id());
-    glUniform2f(glGetUniformLocation(stroke_prog_.id(), "u_pan"), pan.x, pan.y);
-    glUniform1f(glGetUniformLocation(stroke_prog_.id(), "u_zoom"), zoom);
-    glUniform2f(glGetUniformLocation(stroke_prog_.id(), "u_viewport_size"),
-                viewport_size.x, viewport_size.y);
-    glUniform1f(glGetUniformLocation(stroke_prog_.id(), "u_half_width"), half_width);
-    glUniform1i(glGetUniformLocation(stroke_prog_.id(), "u_screen_space"), screen_space ? 1 : 0);
-    glUniform4f(glGetUniformLocation(stroke_prog_.id(), "u_color"),
-                color.r, color.g, color.b, color.a);
-    glUniform1i(glGetUniformLocation(stroke_prog_.id(), "u_aa_enabled"), aa_enabled ? 1 : 0);
-
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, static_cast<GLsizei>(vertices.size()));
+    const RibbonDraw* prev = nullptr;
+    for (const RibbonDraw& d : batch_draws_) {
+        if (!prev || prev->pan != d.pan) glUniform2f(su_.pan, d.pan.x, d.pan.y);
+        if (!prev || prev->zoom != d.zoom) glUniform1f(su_.zoom, d.zoom);
+        if (!prev || prev->viewport_size != d.viewport_size) {
+            glUniform2f(su_.viewport_size, d.viewport_size.x, d.viewport_size.y);
+        }
+        if (!prev || prev->half_width != d.half_width) glUniform1f(su_.half_width, d.half_width);
+        if (!prev || prev->screen_space != d.screen_space) glUniform1i(su_.screen_space, d.screen_space ? 1 : 0);
+        if (!prev || prev->color != d.color) glUniform4f(su_.color, d.color.r, d.color.g, d.color.b, d.color.a);
+        if (!prev || prev->aa_enabled != d.aa_enabled) glUniform1i(su_.aa_enabled, d.aa_enabled ? 1 : 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, d.first, d.count);
+        prev = &d;
+    }
     glBindVertexArray(0);
+    batch_draws_.clear();
+    batch_vertices_.clear();
 }
 
 void GLRenderer::draw_reticle(const glm::vec2& mouse_px, const glm::vec2& viewport_size) {
@@ -518,6 +542,7 @@ void GLRenderer::render(const AppState& state,
     if (state.mode == AppMode::ZOOM_INSPECT) {
         draw_reticle(state.mouse_px, camera.viewport_size);
     }
+    flush_ribbons();
 }
 
 bool GLRenderer::render_snapshot(Canvas& canvas, std::vector<std::uint8_t>& rgba,
@@ -571,6 +596,7 @@ bool GLRenderer::render_snapshot(Canvas& canvas, std::vector<std::uint8_t>& rgba
                         camera.pan, camera.zoom, camera.viewport_size, false, true);
         }
     }
+    flush_ribbons();
 
     // GL rows are bottom-up; image files are top-down.
     const std::size_t row = static_cast<std::size_t>(width) * 4u;

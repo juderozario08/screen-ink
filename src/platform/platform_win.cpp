@@ -66,8 +66,6 @@ private:
     T* ptr_ = nullptr;
 };
 
-constexpr int kHotkeyDrawId = 1;
-constexpr int kHotkeyZoomId = 2;
 constexpr const char* kPipeName = "\\\\.\\pipe\\screen-ink-ipc";
 
 HWND resolve_hwnd(void* native_handle) {
@@ -199,11 +197,6 @@ public:
     ~WinPlatform() override {
         stop_live_capture();
         stop_ipc_server();
-        if (hotkeys_registered_) {
-            SDL_SetWindowsMessageHook(nullptr, nullptr);
-            UnregisterHotKey(nullptr, kHotkeyDrawId);
-            UnregisterHotKey(nullptr, kHotkeyZoomId);
-        }
         for (auto& [hwnd, dib] : dibs_) {
             dib.release();
         }
@@ -324,36 +317,17 @@ public:
     }
 
     bool register_hotkeys() override {
-        if (hotkeys_registered_) {
-            return true;
-        }
-        SDL_SetWindowsMessageHook(&WinPlatform::windows_message_hook, this);
-        BOOL ok1 = RegisterHotKey(nullptr, kHotkeyDrawId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x44);
-        BOOL ok2 = RegisterHotKey(nullptr, kHotkeyZoomId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x5A);
-        hotkeys_registered_ = (ok1 != FALSE) || (ok2 != FALSE);
-        return hotkeys_registered_;
+        return true; // commands arrive over the IPC pipe (start_ipc_server)
     }
 
     HotkeyAction poll_hotkey() override {
-        {
-            std::lock_guard<std::mutex> lock(ipc_mutex_);
-            if (!hotkey_queue_.empty()) {
-                HotkeyAction act = hotkey_queue_.front();
-                hotkey_queue_.pop();
-                return act;
-            }
+        std::lock_guard<std::mutex> lock(ipc_mutex_);
+        if (hotkey_queue_.empty()) {
+            return HotkeyAction::NONE;
         }
-
-        MSG msg{};
-        while (PeekMessageW(&msg, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {
-            if (msg.wParam == kHotkeyDrawId) {
-                return HotkeyAction::TOGGLE_DRAW;
-            }
-            if (msg.wParam == kHotkeyZoomId) {
-                return HotkeyAction::TOGGLE_ZOOM;
-            }
-        }
-        return HotkeyAction::NONE;
+        HotkeyAction act = hotkey_queue_.front();
+        hotkey_queue_.pop();
+        return act;
     }
 
     void select_capture_monitor(void* native_handle) override {
@@ -612,7 +586,9 @@ private:
                 if (ReadFile(pipe, buf, sizeof(buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
                     std::string cmd(buf, bytes_read);
                     std::lock_guard<std::mutex> lock(ipc_mutex_);
-                    if (cmd.find("--quit") != std::string::npos) {
+                    if (cmd.find("--show-hide") != std::string::npos) {
+                        hotkey_queue_.push(HotkeyAction::TOGGLE_DRAW);
+                    } else if (cmd.find("--quit") != std::string::npos) {
                         hotkey_queue_.push(HotkeyAction::QUIT);
                     } else if (cmd.find("--zoom") != std::string::npos) {
                         hotkey_queue_.push(HotkeyAction::TOGGLE_ZOOM);
@@ -626,23 +602,6 @@ private:
         }
     }
 
-    static bool SDLCALL windows_message_hook(void* userdata, MSG* msg) {
-        if (userdata && msg && msg->message == WM_HOTKEY) {
-            auto* self = static_cast<WinPlatform*>(userdata);
-            std::lock_guard<std::mutex> lock(self->ipc_mutex_);
-            if (msg->wParam == kHotkeyDrawId) {
-                self->hotkey_queue_.push(HotkeyAction::TOGGLE_DRAW);
-                return false;
-            }
-            if (msg->wParam == kHotkeyZoomId) {
-                self->hotkey_queue_.push(HotkeyAction::TOGGLE_ZOOM);
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool hotkeys_registered_ = false;
     bool live_active_ = false;
     HMONITOR capture_monitor_ = nullptr;
     std::unordered_map<HWND, Dib> dibs_;

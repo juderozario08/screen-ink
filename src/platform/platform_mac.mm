@@ -11,7 +11,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -98,11 +97,6 @@ public:
             ::close(ipc_fd_);
             ::unlink(ipc_socket_path().c_str());
         }
-        if (event_tap_) {
-            CGEventTapEnable(event_tap_, false);
-            CFRelease(event_tap_);
-            event_tap_ = nullptr;
-        }
     }
 
     void configure_overlay_window(void* native_handle) override {
@@ -134,10 +128,23 @@ public:
                 SDL_DestroySurface(clear);
             }
         } else {
-            SDL_SetWindowShape(sdl_win, nullptr);
+            // Drop the shape. (SDL_SetWindowShape(win, nullptr) fails without
+            // removing it, which left the window ignoring every click.)
+            SDL_ClearProperty(SDL_GetWindowProperties(sdl_win), SDL_PROP_WINDOW_SHAPE_POINTER);
             remember_frontmost_app();
         }
         [nsWindow setIgnoresMouseEvents:enabled];
+        if (!enabled && nsWindow.visible) {
+            // Take keyboard focus back from the app Esc handed it to. macOS may
+            // refuse this; then the first click on the overlay does it (and,
+            // with click-through enabled, also draws).
+            if (@available(macOS 14.0, *)) {
+                [NSApp activate];
+            } else {
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+            [nsWindow makeKeyAndOrderFront:nil];
+        }
     }
 
     void yield_focus() override {
@@ -152,25 +159,7 @@ public:
     }
 
     bool register_hotkeys() override {
-        if (event_tap_) {
-            return true;
-        }
-        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown);
-        event_tap_ = CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
-            kCGEventTapOptionListenOnly,
-            mask,
-            &MacPlatform::event_tap_callback,
-            this);
-        if (!event_tap_) {
-            return false;
-        }
-        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, event_tap_, 0);
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-        CFRelease(source);
-        CGEventTapEnable(event_tap_, true);
-        return true;
+        return true; // commands arrive over the IPC socket (start_ipc_server)
     }
 
     bool start_ipc_server() override {
@@ -227,18 +216,13 @@ public:
                 const ssize_t n = ::read(client, buf, sizeof(buf) - 1);
                 ::close(client);
                 const std::string cmd = n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : "";
+                if (cmd.find("--show-hide") != std::string::npos) return HotkeyAction::TOGGLE_DRAW;
                 if (cmd.find("--quit") != std::string::npos) return HotkeyAction::QUIT;
                 if (cmd.find("--zoom") != std::string::npos) return HotkeyAction::TOGGLE_ZOOM;
                 if (cmd.find("--toggle") != std::string::npos) return HotkeyAction::TOGGLE_DRAW;
             }
         }
-        std::lock_guard<std::mutex> lock(hotkey_mutex_);
-        if (hotkey_queue_.empty()) {
-            return HotkeyAction::NONE;
-        }
-        HotkeyAction act = hotkey_queue_.front();
-        hotkey_queue_.pop();
-        return act;
+        return HotkeyAction::NONE;
     }
 
     // Remembers the display the window is on (by frame, which works while hidden).
@@ -431,35 +415,9 @@ private:
         return nullptr;
     }
 
-    static CGEventRef event_tap_callback(CGEventTapProxy proxy,
-                                         CGEventType type,
-                                         CGEventRef event,
-                                         void* refcon) {
-        (void)proxy;
-        if (type == kCGEventKeyDown && refcon) {
-            auto* self = static_cast<MacPlatform*>(refcon);
-            CGEventFlags flags = CGEventGetFlags(event);
-            const bool ctrl_alt = (flags & kCGEventFlagMaskControl) && (flags & kCGEventFlagMaskAlternate);
-            if (ctrl_alt) {
-                CGKeyCode code = static_cast<CGKeyCode>(
-                    CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
-                std::lock_guard<std::mutex> lock(self->hotkey_mutex_);
-                if (code == 2) {
-                    self->hotkey_queue_.push(HotkeyAction::TOGGLE_DRAW);
-                } else if (code == 6) {
-                    self->hotkey_queue_.push(HotkeyAction::TOGGLE_ZOOM);
-                }
-            }
-        }
-        return event;
-    }
-
-    CFMachPortRef event_tap_ = nullptr;
     int ipc_fd_ = -1;
     NSRunningApplication* previous_app_ = nil;
     CGDirectDisplayID capture_display_ = 0;
-    std::mutex hotkey_mutex_;
-    std::queue<HotkeyAction> hotkey_queue_;
 
     std::mutex frame_mutex_;
     CaptureFrame latest_frame_;

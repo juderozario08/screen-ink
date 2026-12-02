@@ -157,56 +157,11 @@ public:
     }
 
     bool register_hotkeys() override {
-        start_ipc_server();
-#ifdef SCREEN_INK_HAS_X11
-        if (!is_wayland_ && has_x11_) {
-            if (!x11_display_) {
-                x11_display_ = XOpenDisplay(nullptr);
-                x11_owns_display_ = (x11_display_ != nullptr);
-            }
-            if (x11_display_) {
-                Window root = DefaultRootWindow(x11_display_);
-                const unsigned int mods[] = {
-                    ControlMask | Mod1Mask,
-                    ControlMask | Mod1Mask | LockMask,
-                    ControlMask | Mod1Mask | Mod2Mask,
-                    ControlMask | Mod1Mask | LockMask | Mod2Mask
-                };
-                KeyCode key_d = XKeysymToKeycode(x11_display_, XK_d);
-                KeyCode key_z = XKeysymToKeycode(x11_display_, XK_z);
-                for (unsigned int m : mods) {
-                    if (key_d != 0) XGrabKey(x11_display_, key_d, m, root, False, GrabModeAsync, GrabModeAsync);
-                    if (key_z != 0) XGrabKey(x11_display_, key_z, m, root, False, GrabModeAsync, GrabModeAsync);
-                }
-                XSelectInput(x11_display_, root, KeyPressMask);
-                XFlush(x11_display_);
-                return true;
-            }
-        }
-#endif
-        return ipc_fd_ >= 0;
+        return start_ipc_server(); // commands arrive over the IPC socket
     }
 
     HotkeyAction poll_hotkey() override {
-        HotkeyAction ipc_act = poll_ipc_socket();
-        if (ipc_act != HotkeyAction::NONE) {
-            return ipc_act;
-        }
-#ifdef SCREEN_INK_HAS_X11
-        if (!is_wayland_ && x11_display_) {
-            KeyCode key_d = XKeysymToKeycode(x11_display_, XK_d);
-            KeyCode key_z = XKeysymToKeycode(x11_display_, XK_z);
-            while (XPending(x11_display_) > 0) {
-                XEvent ev{};
-                XNextEvent(x11_display_, &ev);
-                if (ev.type == KeyPress) {
-                    if (ev.xkey.keycode == key_d) return HotkeyAction::TOGGLE_DRAW;
-                    if (ev.xkey.keycode == key_z) return HotkeyAction::TOGGLE_ZOOM;
-                }
-            }
-        }
-#endif
-        return HotkeyAction::NONE;
+        return poll_ipc_socket();
     }
 
     bool capture_single_frame(CaptureFrame& out) override {
@@ -311,6 +266,9 @@ private:
             return HotkeyAction::NONE;
         }
         std::string cmd(buf, static_cast<std::size_t>(n));
+        if (cmd.find("--show-hide") != std::string::npos) {
+            return HotkeyAction::TOGGLE_DRAW;
+        }
         if (cmd.find("--quit") != std::string::npos) {
             return HotkeyAction::QUIT;
         }

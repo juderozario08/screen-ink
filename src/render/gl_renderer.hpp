@@ -130,6 +130,10 @@ public:
                 bool show_hud);
 
 private:
+    // Queues a ribbon; flush_ribbons() uploads every queued vertex in one go and
+    // draws them in order. One upload per frame matters on macOS, whose OpenGL
+    // stalls the CPU until the GPU is done whenever a buffer still in use by an
+    // earlier draw is updated (it was once per stroke and toolbar piece).
     void draw_ribbon(const std::vector<StrokeVertex>& vertices,
                      const glm::vec4& color,
                      float half_width,
@@ -138,6 +142,8 @@ private:
                      const glm::vec2& viewport_size,
                      bool screen_space,
                      bool aa_enabled);
+
+    void flush_ribbons();
 
     void draw_reticle(const glm::vec2& mouse_px, const glm::vec2& viewport_size);
 
@@ -150,6 +156,25 @@ private:
     GlVertexArray stroke_vao_;
     GlBuffer stroke_vbo_;
     std::size_t stroke_vbo_capacity_ = 0;
+
+    struct RibbonDraw {
+        GLint first;
+        GLsizei count;
+        glm::vec4 color;
+        float half_width;
+        glm::vec2 pan;
+        float zoom;
+        glm::vec2 viewport_size;
+        bool screen_space;
+        bool aa_enabled;
+    };
+    std::vector<StrokeVertex> batch_vertices_;
+    std::vector<RibbonDraw> batch_draws_;
+
+    struct StrokeUniforms {
+        GLint pan = -1, zoom = -1, viewport_size = -1, half_width = -1;
+        GLint screen_space = -1, color = -1, aa_enabled = -1;
+    } su_;
 
     void ensure_offscreen_target(int width, int height);
 

@@ -44,10 +44,11 @@ std::string daemon_lock_path() {
     return dir.empty() ? std::string() : dir + "/daemon.pid";
 }
 
-// Asks a running overlay to quit. False if none is listening.
-bool quit_running_overlay() {
+// Sends a command (--quit, --show-hide) to a running overlay. False if none is
+// listening.
+bool send_to_overlay(const char* command) {
     auto platform = create_platform();
-    return platform && platform->send_cli_command("--quit");
+    return platform && platform->send_cli_command(command);
 }
 
 // Stops a running daemon (so a reinstall can take the hotkey) and waits for it.
@@ -116,8 +117,14 @@ std::string format_hotkey(const sys::Hotkey& hk) {
     return out + (hk.key == "SPACE" ? std::string("Space") : hk.key);
 }
 
+sys::Hotkey show_hide_hotkey(const sys::Hotkey& start_quit) {
+    sys::Hotkey hk = start_quit;
+    hk.mods |= (hk.mods & sys::MOD_SHIFT) ? sys::MOD_ALT : sys::MOD_SHIFT;
+    return hk;
+}
+
 int toggle_overlay() {
-    if (quit_running_overlay()) {
+    if (send_to_overlay("--quit")) {
         std::cout << "Quit the running screen-ink overlay.\n";
         return 0;
     }
@@ -141,19 +148,28 @@ int run_daemon(const std::string& hotkey_text) {
         return 0;
     }
     sys::prepare_daemon_process();
-    std::cout << "[screen-ink] Daemon waiting for " << format_hotkey(*hk) << std::endl;
+    const sys::Hotkey show_hide = show_hide_hotkey(*hk);
+    std::cout << "[screen-ink] Daemon waiting for " << format_hotkey(*hk) << " (start / quit) and "
+              << format_hotkey(show_hide) << " (show / hide the toolbar)" << std::endl;
 
     long child = 0;
     auto last_press = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-    auto on_press = [&]() {
-        // Ignore key bounce / a press while the previous toggle is still settling.
+    auto on_press = [&](std::size_t which) {
+        // Ignore key bounce / a press while the previous one is still settling.
         const auto now = std::chrono::steady_clock::now();
         if (now - last_press < std::chrono::milliseconds(350)) {
             return;
         }
         last_press = now;
 
-        if (quit_running_overlay()) {
+        // This process just received the hotkey, so it may hand the foreground
+        // on: lets the overlay take keyboard focus when it shows its toolbar.
+        sys::allow_foreground_handoff();
+        if (which == 1) {
+            send_to_overlay("--show-hide"); // nothing running: nothing to show
+            return;
+        }
+        if (send_to_overlay("--quit")) {
             child = 0;
             return;
         }
@@ -167,7 +183,7 @@ int run_daemon(const std::string& hotkey_text) {
     };
 
     std::string error;
-    if (!sys::run_hotkey_loop(*hk, on_press, error)) {
+    if (!sys::run_hotkey_loop({*hk, show_hide}, on_press, error)) {
         std::cerr << "[screen-ink] Cannot register " << format_hotkey(*hk) << ": " << error << "\n";
         return 1;
     }
@@ -185,7 +201,7 @@ int install_daemon(const std::optional<std::string>& hotkey_text) {
     } else {
         std::cout << "Choose the shortcut that starts and quits screen-ink.\n"
                   << "Write it as modifiers and a key joined with +, for example\n"
-                  << "  " << sys::default_hotkey_text() << "   Ctrl+Alt+P   Ctrl+Shift+"
+                  << "  " << sys::default_hotkey_text() << "   Ctrl+Shift+F9   Ctrl+Shift+"
                   << sys::super_key_name() << "+F9\n"
                   << "Modifiers: Ctrl, Alt, Shift, " << sys::super_key_name()
                   << ". Keys: A-Z, 0-9, F1-F20, Space.\n";
@@ -207,7 +223,7 @@ int install_daemon(const std::optional<std::string>& hotkey_text) {
     stop_running_daemon();
     bool needs_start = false;
     std::string message;
-    const bool ok = sys::install_autostart(*hk, text, needs_start, message);
+    const bool ok = sys::install_autostart(*hk, text, show_hide_hotkey(*hk), needs_start, message);
     std::cout << (ok ? "" : "Warning: ") << message << "\n";
     if (!ok) {
         return 1;
@@ -217,7 +233,9 @@ int install_daemon(const std::optional<std::string>& hotkey_text) {
             std::cerr << "Could not start the daemon now; it will start at next login.\n";
         }
     }
-    std::cout << "Done. Press " << text << " to start screen-ink, and again to quit it.\n";
+    std::cout << "Done. Press " << text << " to start screen-ink, and again to quit it.\n"
+              << "Esc hides the toolbar (drawings stay); " << format_hotkey(show_hide_hotkey(*hk))
+              << " shows it again (and hides it too).\n";
     return 0;
 }
 
@@ -257,6 +275,13 @@ bool self_test_hotkeys() {
             std::cerr << "[FAIL] parse_hotkey(\"" << c.text << "\")\n";
             ok = false;
         }
+    }
+    const auto start = parse_hotkey("Super+F4");
+    const auto shifted = parse_hotkey("Ctrl+Shift+F9");
+    if (!start || show_hide_hotkey(*start).mods != (sys::MOD_SUPER | sys::MOD_SHIFT) || !shifted ||
+        show_hide_hotkey(*shifted).mods != (sys::MOD_CTRL | sys::MOD_SHIFT | sys::MOD_ALT)) {
+        std::cerr << "[FAIL] show_hide_hotkey\n";
+        ok = false;
     }
     if (ok) std::cout << "[PASS] Hotkey parsing\n";
     return ok;

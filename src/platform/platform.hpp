@@ -11,9 +11,8 @@ enum class HotkeyAction {
     NONE,
     TOGGLE_DRAW,
     TOGGLE_ZOOM,
-    TOGGLE_PIN,
     ESCAPE,
-    QUIT // from `screen-ink --toggle` / the hotkey daemon
+    QUIT          // `--quit` over IPC (the start/quit hotkey while running)
 };
 
 struct CaptureFrame {
@@ -37,6 +36,8 @@ public:
     // overlay steps aside (toolbar hidden, click-through on).
     virtual void yield_focus() {}
 
+    // Sets up whatever poll_hotkey() reads (IPC commands); the app has no global
+    // hotkeys of its own: the start/quit hotkey belongs to the daemon.
     virtual bool register_hotkeys() = 0;
     virtual HotkeyAction poll_hotkey() = 0;
 

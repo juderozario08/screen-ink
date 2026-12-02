@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <string>
 #include <glm/geometric.hpp>
 
 namespace screen_ink {
@@ -127,6 +129,35 @@ void append_rect_outline(std::vector<HudDrawCmd>& cmds,
     append_screen_line(cmds, bl, tl, half_width_px, color);
 }
 
+// Tooltip text for a toolbar button: what it does and its key.
+std::string button_label(const HudButton& b) {
+    static constexpr const char* kColorNames[] = {"Black", "White", "Red",   "Orange", "Yellow",
+                                                  "Green", "Cyan",  "Blue",  "Violet", "Pink"};
+    switch (b.action) {
+        case HudAction::TOOL:
+            switch (static_cast<ToolType>(b.index)) {
+                case ToolType::PEN:         return "Pen  (1)";
+                case ToolType::HIGHLIGHTER: return "Highlighter  (2 / H)";
+                case ToolType::LINE:        return "Line  (3 / L)";
+                case ToolType::ARROW:       return "Arrow  (4 / A)";
+                case ToolType::RECTANGLE:   return "Rectangle  (5 / R)";
+                case ToolType::ELLIPSE:     return "Ellipse  (6 / O)";
+            }
+            return "";
+        case HudAction::COLOR:
+            if (b.index >= 0 && b.index < static_cast<int>(std::size(kColorNames))) {
+                return std::string(kColorNames[b.index]) + "  ([ / ] to cycle)";
+            }
+            return "Colour";
+        case HudAction::WIDTH_CYCLE:     return "Stroke width  (W)";
+        case HudAction::PIN_PASSTHROUGH: return "Hide toolbar, keep drawings  (Esc)";
+        case HudAction::CLEAR_CANVAS:    return "Clear this monitor  (Delete)";
+        case HudAction::INFO:            return "Keyboard shortcuts  (I)";
+        case HudAction::NONE:            break;
+    }
+    return "";
+}
+
 bool point_in_rect(const glm::vec2& pt, const glm::vec2& pos, const glm::vec2& size) {
     return pt.x >= pos.x && pt.x <= (pos.x + size.x) &&
            pt.y >= pos.y && pt.y <= (pos.y + size.y);
@@ -206,6 +237,37 @@ bool HudBar::hit_test_bar(const glm::vec2& mouse_px, const glm::vec2& viewport_s
     return point_in_rect(mouse_px, {r.x, r.y}, {r.z, r.w});
 }
 
+int HudBar::button_at(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const {
+    if (!hit_test_bar(mouse_px, viewport_size)) {
+        return -1;
+    }
+    const auto buttons = compute_buttons(viewport_size);
+    for (std::size_t i = 0; i < buttons.size(); ++i) {
+        if (point_in_rect(mouse_px, buttons[i].pos, buttons[i].size)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void HudBar::append_tooltip(std::vector<HudDrawCmd>& cmds, const HudButton& button,
+                            const glm::vec2& viewport_size) const {
+    const std::string label = button_label(button);
+    if (label.empty()) {
+        return;
+    }
+    constexpr float kTipScale = 2.0f;
+    constexpr float kTipPadX = 10.0f;
+    constexpr float kTipPadY = 7.0f;
+    const glm::vec2 size{text_width(label, kTipScale) + kTipPadX * 2.0f, 12.0f * kTipScale + kTipPadY * 2.0f - 6.0f};
+    const glm::vec4 bar = bar_rect(viewport_size);
+    glm::vec2 pos{std::floor(button.pos.x + button.size.x * 0.5f - size.x * 0.5f), bar.y - 10.0f - size.y};
+    pos.x = std::clamp(pos.x, 4.0f, std::max(4.0f, viewport_size.x - size.x - 4.0f));
+    append_rect_fill(cmds, pos, size, {0.05f, 0.06f, 0.08f, 0.97f});
+    append_rect_outline(cmds, pos, size, 0.8f, {0.40f, 0.44f, 0.52f, 0.95f});
+    append_text(cmds, label, pos + glm::vec2(kTipPadX, kTipPadY), kTipScale, {0.95f, 0.97f, 1.0f, 1.0f});
+}
+
 HudClick HudBar::handle_click(const glm::vec2& mouse_px,
                               const glm::vec2& viewport_size,
                               AppState& state) const {
@@ -240,14 +302,19 @@ std::vector<HudDrawCmd> HudBar::build_draw_list(const AppState& state,
     const glm::vec4 fg{0.92f, 0.94f, 0.98f, 1.0f};
     const glm::vec4 current = palette_color(state.active_color);
 
-    for (const auto& btn : compute_buttons(viewport_size)) {
+    const auto buttons = compute_buttons(viewport_size);
+    const int hovered = state.is_drawing ? -1 : state.hovered_button;
+    for (std::size_t bi = 0; bi < buttons.size(); ++bi) {
+        const HudButton& btn = buttons[bi];
         const glm::vec2 c = btn.pos + btn.size * 0.5f;
+        const bool is_hovered = static_cast<int>(bi) == hovered;
 
         if (btn.action == HudAction::COLOR) {
             const bool is_active = (state.active_color == btn.index);
-            if (is_active) {
-                append_rect_outline(cmds, btn.pos + glm::vec2(1.0f), btn.size - glm::vec2(2.0f),
-                                    1.2f, {0.95f, 0.97f, 1.0f, 1.0f});
+            if (is_active || is_hovered) {
+                append_rect_outline(cmds, btn.pos + glm::vec2(1.0f), btn.size - glm::vec2(2.0f), 1.2f,
+                                    is_active ? glm::vec4(0.95f, 0.97f, 1.0f, 1.0f)
+                                              : glm::vec4(0.55f, 0.60f, 0.68f, 0.9f));
             }
             const glm::vec2 inset{7.0f};
             append_rect_fill(cmds, btn.pos + inset, btn.size - inset * 2.0f, palette_color(btn.index));
@@ -266,9 +333,9 @@ std::vector<HudDrawCmd> HudBar::build_draw_list(const AppState& state,
             is_active = state.show_help;
         }
 
-        glm::vec4 bg = is_active
-            ? glm::vec4(0.24f, 0.31f, 0.44f, 0.95f)
-            : glm::vec4(0.16f, 0.18f, 0.22f, 0.90f);
+        glm::vec4 bg = is_active    ? glm::vec4(0.24f, 0.31f, 0.44f, 0.95f)
+                       : is_hovered ? glm::vec4(0.22f, 0.25f, 0.31f, 0.95f)
+                                    : glm::vec4(0.16f, 0.18f, 0.22f, 0.90f);
         append_rect_fill(cmds, btn.pos, btn.size, bg);
         if (is_active) {
             append_rect_outline(cmds, btn.pos, btn.size, 1.0f, {0.95f, 0.97f, 1.0f, 0.95f});
@@ -342,6 +409,8 @@ std::vector<HudDrawCmd> HudBar::build_draw_list(const AppState& state,
 
     if (state.show_help) {
         append_help_panel(cmds, viewport_size);
+    } else if (hovered >= 0 && hovered < static_cast<int>(buttons.size())) {
+        append_tooltip(cmds, buttons[static_cast<std::size_t>(hovered)], viewport_size);
     }
     return cmds;
 }
