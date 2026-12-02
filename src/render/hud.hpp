@@ -1,0 +1,57 @@
+#pragma once
+
+#include "app_state.hpp"
+#include "core/geometry.hpp"
+
+#include <glm/vec2.hpp>
+#include <glm/vec4.hpp>
+#include <vector>
+
+namespace screen_ink {
+
+enum class HudAction {
+    NONE,
+    TOOL,            // HudButton::index is the ToolType
+    COLOR,           // HudButton::index is the palette index
+    WIDTH_CYCLE,
+    PIN_PASSTHROUGH,
+    CLEAR_CANVAS
+};
+
+struct HudButton {
+    HudAction action = HudAction::NONE;
+    int index = 0;
+    glm::vec2 pos{0.0f};
+    glm::vec2 size{0.0f};
+};
+
+struct HudClick {
+    HudAction action = HudAction::NONE;
+    int index = 0;
+};
+
+struct HudDrawCmd {
+    std::vector<StrokeVertex> vertices;
+    glm::vec4 color{1.0f};
+    float half_width_px = 1.0f;
+    bool aa_enabled = false;
+};
+
+class HudBar {
+public:
+    std::vector<HudButton> compute_buttons(const glm::vec2& viewport_size) const;
+    glm::vec4 bar_rect(const glm::vec2& viewport_size) const;
+
+    bool hit_test_bar(const glm::vec2& mouse_px, const glm::vec2& viewport_size) const;
+
+    // Applies tool/colour/width changes to `state`; returns what was clicked so the
+    // caller can handle actions that affect the app or canvas (pin, clear).
+    HudClick handle_click(const glm::vec2& mouse_px,
+                          const glm::vec2& viewport_size,
+                          AppState& state) const;
+
+    std::vector<HudDrawCmd> build_draw_list(const AppState& state,
+                                            const glm::vec2& viewport_size) const;
+};
+
+} // namespace screen_ink

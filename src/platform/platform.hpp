@@ -1,0 +1,69 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace screen_ink {
+
+enum class HotkeyAction {
+    NONE,
+    TOGGLE_DRAW,
+    TOGGLE_ZOOM,
+    TOGGLE_PIN,
+    ESCAPE
+};
+
+struct CaptureFrame {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> bgra_pixels;
+
+    bool valid() const {
+        return width > 0 && height > 0 &&
+               bgra_pixels.size() >= static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    }
+};
+
+class IPlatform {
+public:
+    virtual ~IPlatform() = default;
+
+    virtual void configure_overlay_window(void* native_handle) = 0;
+    virtual void set_click_through(void* native_handle, bool enabled) = 0;
+
+    virtual bool register_hotkeys() = 0;
+    virtual HotkeyAction poll_hotkey() = 0;
+
+    // Chooses which monitor capture_single_frame()/live capture read from: the one
+    // the given window is on. Backends that only capture one screen can ignore it.
+    virtual void select_capture_monitor(void* /*native_handle*/) {}
+
+    virtual bool capture_single_frame(CaptureFrame& out) = 0;
+    virtual bool start_live_capture() = 0;
+    virtual void stop_live_capture() = 0;
+    virtual bool get_latest_frame(CaptureFrame& out) = 0;
+
+    virtual float get_dpi_scale() const = 0;
+
+    // CPU presentation for platforms where a transparent GL window can't be trusted
+    // (on Windows, some GPU drivers show such a window as solid black on some
+    // monitors). If begin_cpu_frame() returns a buffer, the caller renders off-screen,
+    // reads the frame into it as bottom-up, premultiplied BGRA (width*height*4
+    // bytes), then calls end_cpu_frame(), instead of swapping the window.
+    virtual std::uint8_t* begin_cpu_frame(void* /*native_handle*/, int /*width*/, int /*height*/) {
+        return nullptr;
+    }
+    virtual void end_cpu_frame(void* /*native_handle*/) {}
+    virtual bool presents_from_cpu() const { return false; }
+    // Releases per-window resources before the window is destroyed.
+    virtual void forget_window(void* /*native_handle*/) {}
+
+    virtual bool start_ipc_server() { return false; }
+    virtual bool send_cli_command(const std::string& /*command*/) { return false; }
+};
+
+std::unique_ptr<IPlatform> create_platform();
+
+} // namespace screen_ink
