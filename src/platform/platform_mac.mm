@@ -1,5 +1,6 @@
 #include "platform/platform.hpp"
 
+#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -7,10 +8,14 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -85,13 +90,90 @@ NSWindow* resolve_ns_window(void* native_handle) {
     return (__bridge NSWindow*)native_handle;
 }
 
+// Which Space a monitor shows. macOS has no public API for this; these private
+// SkyLight/CoreGraphics functions are what window managers (yabai, AltTab,
+// Rectangle) use. Looked up at runtime: if a macOS release drops them, every
+// desktop just shares one drawing.
+class SpaceQuery {
+public:
+    SpaceQuery() {
+        main_connection_ = reinterpret_cast<MainConnectionFn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+        display_space_ = reinterpret_cast<DisplaySpaceFn>(dlsym(RTLD_DEFAULT, "CGSManagedDisplayGetCurrentSpace"));
+        active_space_ = reinterpret_cast<ActiveSpaceFn>(dlsym(RTLD_DEFAULT, "CGSGetActiveSpace"));
+        display_uuid_ = reinterpret_cast<DisplayUuidFn>(dlsym(RTLD_DEFAULT, "CGDisplayCreateUUIDFromDisplayID"));
+    }
+
+    // The current Space on `display`, or 0 if it can't be told.
+    std::uint64_t space_for_display(CGDirectDisplayID display) const {
+        if (!main_connection_) {
+            return 0;
+        }
+        const int cid = main_connection_();
+        std::uint64_t space = 0;
+        // With "Displays have separate Spaces" (the default) each monitor has
+        // its own current Space, named by the display's UUID.
+        if (display_space_ && display_uuid_ && display != 0) {
+            if (CFUUIDRef uuid = display_uuid_(display)) {
+                if (CFStringRef name = CFUUIDCreateString(kCFAllocatorDefault, uuid)) {
+                    space = display_space_(cid, name);
+                    CFRelease(name);
+                }
+                CFRelease(uuid);
+            }
+        }
+        if (space == 0 && active_space_) {
+            space = active_space_(cid);
+        }
+        return space;
+    }
+
+private:
+    using MainConnectionFn = int (*)();
+    using DisplaySpaceFn = std::uint64_t (*)(int, CFStringRef);
+    using ActiveSpaceFn = std::uint64_t (*)(int);
+    using DisplayUuidFn = CFUUIDRef (*)(CGDirectDisplayID);
+    MainConnectionFn main_connection_ = nullptr;
+    DisplaySpaceFn display_space_ = nullptr;
+    ActiveSpaceFn active_space_ = nullptr;
+    DisplayUuidFn display_uuid_ = nullptr;
+};
+
 class MacPlatform final : public IPlatform {
 public:
     // Created before SDL starts (and activates this app), so this is the app
     // the user was in when screen-ink was started.
-    MacPlatform() { remember_frontmost_app(); }
+    MacPlatform() {
+        remember_frontmost_app();
+        // Keep track of the app the user is in, so Esc gives keyboard focus back
+        // to the app they last used, not the one in front when the toolbar showed.
+        activate_observer_ = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification* note) {
+                        NSRunningApplication* app = note.userInfo[NSWorkspaceApplicationKey];
+                        if (app && app.processIdentifier != getpid()) {
+                            previous_app_ = app;
+                        }
+                    }];
+        // Delivered on the main thread when any monitor switches Space
+        // (desktops and full-screen apps alike).
+        std::atomic<bool>* flag = &space_changed_;
+        space_observer_ = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification*) {
+                        flag->store(true);
+                    }];
+    }
 
     ~MacPlatform() override {
+        set_escape_hotkey(false);
+        if (escape_handler_) RemoveEventHandler(escape_handler_);
+        for (id observer : {space_observer_, activate_observer_}) {
+            if (observer) [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:observer];
+        }
         stop_live_capture();
         if (ipc_fd_ >= 0) {
             ::close(ipc_fd_);
@@ -104,12 +186,23 @@ public:
         if (!nsWindow) {
             return;
         }
+        // An accessory app (no Dock icon or menu bar, like other overlays): its
+        // windows may sit on top of other apps' full-screen Spaces, and starting
+        // or activating it doesn't switch Spaces. It can still take keyboard focus.
+        if (NSApp.activationPolicy != NSApplicationActivationPolicyAccessory) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
         [nsWindow setLevel:NSScreenSaverWindowLevel];
         [nsWindow setOpaque:NO];
         [nsWindow setBackgroundColor:[NSColor clearColor]];
+        // On every Space, including full-screen ones, and left in place by
+        // Mission Control and Cmd+` window cycling.
         [nsWindow setCollectionBehavior:
             NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary];
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorIgnoresCycle];
+        [nsWindow setHidesOnDeactivate:NO];
     }
 
     // SDL re-evaluates ignoresMouseEvents on every mouse move over a transparent
@@ -155,6 +248,40 @@ public:
             [previous_app_ activateWithOptions:0];
         } else {
             [NSApp deactivate];
+        }
+    }
+
+    std::uint64_t current_space(void* native_handle) override {
+        NSWindow* nsWindow = resolve_ns_window(native_handle);
+        NSScreen* screen = nsWindow ? nsWindow.screen : nil;
+        if (!screen) screen = [NSScreen mainScreen];
+        NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
+        return spaces_.space_for_display(number ? number.unsignedIntValue : 0);
+    }
+
+    bool take_space_changed() override {
+        return space_changed_.exchange(false);
+    }
+
+    void set_escape_hotkey(bool enabled) override {
+        if (enabled == (escape_hotkey_ != nullptr)) {
+            return;
+        }
+        if (!enabled) {
+            UnregisterEventHotKey(escape_hotkey_);
+            escape_hotkey_ = nullptr;
+            return;
+        }
+        if (!escape_handler_) {
+            EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
+            InstallEventHandler(GetApplicationEventTarget(), &MacPlatform::on_escape_hotkey, 1, &spec, this,
+                                &escape_handler_);
+        }
+        // Carbon hot keys need no Accessibility permission. Esc is only taken
+        // while the toolbar shows (the overlay covers the screen then anyway).
+        const EventHotKeyID hk_id{'SIEs', 1};
+        if (RegisterEventHotKey(kVK_Escape, 0, hk_id, GetApplicationEventTarget(), 0, &escape_hotkey_) != noErr) {
+            escape_hotkey_ = nullptr; // Esc still works while the overlay has focus
         }
     }
 
@@ -209,6 +336,11 @@ public:
     }
 
     HotkeyAction poll_hotkey() override {
+        if (!pending_.empty()) {
+            const HotkeyAction act = pending_.front();
+            pending_.pop();
+            return act;
+        }
         if (ipc_fd_ >= 0) {
             const int client = ::accept(ipc_fd_, nullptr, nullptr);
             if (client >= 0) {
@@ -351,6 +483,16 @@ public:
     }
 
 private:
+    static OSStatus on_escape_hotkey(EventHandlerCallRef, EventRef event, void* userdata) {
+        EventHotKeyID id{};
+        if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr, sizeof(id), nullptr,
+                              &id) != noErr || id.signature != 'SIEs') {
+            return eventNotHandledErr;
+        }
+        static_cast<MacPlatform*>(userdata)->pending_.push(HotkeyAction::ESCAPE);
+        return noErr;
+    }
+
     // The app to hand keyboard focus back to when the overlay steps aside.
     void remember_frontmost_app() {
         NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
@@ -417,6 +559,13 @@ private:
 
     int ipc_fd_ = -1;
     NSRunningApplication* previous_app_ = nil;
+    SpaceQuery spaces_;
+    std::atomic<bool> space_changed_{false};
+    id space_observer_ = nil;
+    id activate_observer_ = nil;
+    EventHotKeyRef escape_hotkey_ = nullptr;
+    EventHandlerRef escape_handler_ = nullptr;
+    std::queue<HotkeyAction> pending_; // Esc presses from the hot key, main thread only
     CGDirectDisplayID capture_display_ = 0;
 
     std::mutex frame_mutex_;

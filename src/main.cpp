@@ -21,6 +21,7 @@
 #include <optional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace screen_ink {
@@ -56,7 +57,7 @@ void print_help(const char* argv0) {
         << "  I or ?           Show / hide the keyboard shortcuts (or the info button)\n"
         << "  P                Screenshot of the monitor under the mouse, with drawings,\n"
         << "                   saved to your Pictures folder\n"
-        << "  C                Clear all drawings on every monitor\n"
+        << "  C                Clear the drawings of this desktop on every monitor\n"
         << "  Delete           Clear the monitor under the mouse\n"
         << "  Ctrl+Z           Undo\n"
         << "  Ctrl+R           Redo (Ctrl+Y and Ctrl+Shift+Z also redo)\n"
@@ -230,7 +231,9 @@ struct Overlay {
     SDL_GLContext gl = nullptr;
     GLRenderer renderer;
     Camera2D camera;
-    Canvas canvas;
+    Canvas canvas;              // the drawing of the desktop (Space) showing now
+    std::uint64_t space = 0;    // which desktop that is (0: unknown / shared)
+    std::unordered_map<std::uint64_t, Canvas> other_spaces; // drawings of the other desktops
     bool dirty = true;
 
     Overlay() = default;
@@ -265,6 +268,13 @@ public:
 
         // Let the first click on an inactive overlay (another monitor) draw immediately.
         SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#ifdef __APPLE__
+        // Don't let SDL make this a regular Dock app: macOS keeps regular apps'
+        // windows off other apps' full-screen Spaces and switches to a desktop
+        // Space when one starts. The overlay is an accessory app instead (see
+        // MacPlatform::configure_overlay_window).
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+#endif
 
         SdlGuard sdl(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
         if (!sdl.ok) {
@@ -304,9 +314,17 @@ public:
 
         enter_mode(AppMode::OVERLAY_DRAW);
 
+        Uint64 last_space_check = SDL_GetTicks();
         while (state_.running) {
             process_events();
             poll_platform_hotkeys();
+            // Each desktop keeps its own drawing: swap on a desktop switch (and
+            // re-check now and then, in case a notification came early or not at all).
+            const Uint64 now = SDL_GetTicks();
+            if (platform_->take_space_changed() || now - last_space_check >= 250) {
+                last_space_check = now;
+                sync_spaces();
+            }
             const bool rendered = render_dirty_overlays();
             if (!rendered) {
                 // Nothing to draw while the toolbar is hidden: check in less often.
@@ -404,6 +422,7 @@ private:
 
         place_overlay(*o);
         platform_->configure_overlay_window(win);
+        o->space = platform_->current_space(win);
         return o;
     }
 
@@ -611,11 +630,41 @@ private:
         } else {
             SDL_ShowCursor();
         }
+        platform_->set_escape_hotkey(next_mode == AppMode::OVERLAY_DRAW || next_mode == AppMode::ZOOM_INSPECT);
         if (next_mode == AppMode::PASSTHROUGH) {
             state_.show_help = false;
             platform_->yield_focus(); // typing goes back to the user's app
         }
         mark_all_dirty();
+    }
+
+    // Shows each monitor the drawing of the desktop (Space) it is on now,
+    // keeping the drawing of the desktop it left for when it comes back.
+    void sync_spaces() {
+        for (auto& o : overlays_) {
+            const std::uint64_t space = platform_->current_space(o->window.get());
+            if (space == 0 || space == o->space) {
+                continue;
+            }
+            if (o.get() == zoom_) {
+                enter_mode(AppMode::OVERLAY_DRAW); // the zoom snapshot is of the old desktop
+            }
+            if (drawing_on_ == o.get()) {
+                stop_drawing();
+            }
+            if (o->space != 0 && !o->canvas.empty()) {
+                o->other_spaces[o->space] = std::move(o->canvas);
+            }
+            auto it = o->other_spaces.find(space);
+            if (it != o->other_spaces.end()) {
+                o->canvas = std::move(it->second);
+                o->other_spaces.erase(it);
+            } else {
+                o->canvas = Canvas{};
+            }
+            o->space = space;
+            o->dirty = true;
+        }
     }
 
     void clear_all() {
@@ -634,7 +683,7 @@ private:
             {show_hide_hotkey_, "Show the toolbar again (or hide it)"},
             {quit_hotkey_, "Quit screen-ink (drawings are gone)"},
             {"P", "Screenshot this monitor to Pictures"},
-            {"C", "Clear all drawings"},
+            {"C", "Clear this desktop's drawings"},
             {"Delete", "Clear this monitor"},
             {mod + "+Z", "Undo"},
             {mod + "+R", "Redo"},

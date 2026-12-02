@@ -35,6 +35,9 @@ public:
     // Gives keyboard focus back to the app/window the user was using, when the
     // overlay steps aside (toolbar hidden, click-through on).
     virtual void yield_focus() {}
+    // While the toolbar shows, take Esc system-wide, so it hides the toolbar even
+    // when another app has keyboard focus (delivered as HotkeyAction::ESCAPE).
+    virtual void set_escape_hotkey(bool /*enabled*/) {}
 
     // Sets up whatever poll_hotkey() reads (IPC commands); the app has no global
     // hotkeys of its own: the start/quit hotkey belongs to the daemon.
@@ -64,6 +67,13 @@ public:
     virtual bool presents_from_cpu() const { return false; }
     // Releases per-window resources before the window is destroyed.
     virtual void forget_window(void* /*native_handle*/) {}
+
+    // Identifies the virtual desktop (macOS Space) showing on the window's
+    // monitor, so each desktop can keep its own drawing. 0 when unknown or not
+    // supported: then every desktop shares one drawing.
+    virtual std::uint64_t current_space(void* /*native_handle*/) { return 0; }
+    // True (once) after the visible desktop changed on any monitor.
+    virtual bool take_space_changed() { return false; }
 
     virtual bool start_ipc_server() { return false; }
     virtual bool send_cli_command(const std::string& /*command*/) { return false; }
