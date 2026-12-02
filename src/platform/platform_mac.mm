@@ -144,7 +144,7 @@ public:
                 return true;
             }
         }
-        CGImageRef img = CGDisplayCreateImage(CGMainDisplayID());
+        CGImageRef img = capture_main_display_image();
         if (!img) {
             return false;
         }
@@ -162,7 +162,8 @@ public:
             8,
             static_cast<size_t>(w) * 4u,
             cs,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+            static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
+                static_cast<uint32_t>(kCGBitmapByteOrder32Little));
         if (ctx) {
             CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
             CGContextRelease(ctx);
@@ -243,6 +244,55 @@ public:
     }
 
 private:
+    // One-shot screenshot of the main display. CGDisplayCreateImage is gone from
+    // the macOS 15 SDK, so this goes through ScreenCaptureKit (macOS 14+) and
+    // waits for its async callback. Returns a +1 CGImageRef or nullptr.
+    static CGImageRef capture_main_display_image() {
+        if (@available(macOS 14.0, *)) {
+            __block CGImageRef result = nullptr;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                      onScreenWindowsOnly:YES
+                                                        completionHandler:^(SCShareableContent* content, NSError* err) {
+                SCDisplay* display = nil;
+                if (!err) {
+                    const CGDirectDisplayID mainId = CGMainDisplayID();
+                    for (SCDisplay* d in content.displays) {
+                        if (d.displayID == mainId) {
+                            display = d;
+                            break;
+                        }
+                    }
+                    if (!display) {
+                        display = content.displays.firstObject;
+                    }
+                }
+                if (!display) {
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+                SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+                const CGFloat scale = filter.pointPixelScale;
+                config.width = static_cast<size_t>(filter.contentRect.size.width * scale);
+                config.height = static_cast<size_t>(filter.contentRect.size.height * scale);
+                config.pixelFormat = kCVPixelFormatType_32BGRA;
+                config.showsCursor = NO;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:config
+                                          completionHandler:^(CGImageRef image, NSError* capErr) {
+                    if (!capErr && image) {
+                        result = CGImageRetain(image);
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            return result;
+        }
+        return nullptr;
+    }
+
     static CGEventRef event_tap_callback(CGEventTapProxy proxy,
                                          CGEventType type,
                                          CGEventRef event,

@@ -46,6 +46,40 @@ FetchContent_Declare(
     SOURCE_SUBDIR cmake
 )
 
+# glad's generator is a Python script that needs jinja2. System/Homebrew Python
+# often lacks it (and PEP 668 forbids a global pip install), so when it is
+# missing, make a private venv in the build dir and point glad at it.
+find_package(Python COMPONENTS Interpreter REQUIRED)
+execute_process(
+    COMMAND "${Python_EXECUTABLE}" -c "import jinja2"
+    RESULT_VARIABLE _jinja2_missing OUTPUT_QUIET ERROR_QUIET
+)
+if(_jinja2_missing)
+    set(_glad_venv "${CMAKE_BINARY_DIR}/glad-venv")
+    if(WIN32)
+        set(_glad_py "${_glad_venv}/Scripts/python.exe")
+    else()
+        set(_glad_py "${_glad_venv}/bin/python3")
+    endif()
+    if(NOT EXISTS "${_glad_py}")
+        message(STATUS "jinja2 not found; creating ${_glad_venv} for glad")
+        execute_process(COMMAND "${Python_EXECUTABLE}" -m venv "${_glad_venv}"
+                        COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    execute_process(COMMAND "${_glad_py}" -c "import jinja2"
+                    RESULT_VARIABLE _venv_jinja2_missing OUTPUT_QUIET ERROR_QUIET)
+    if(_venv_jinja2_missing)
+        execute_process(COMMAND "${_glad_py}" -m pip install --quiet jinja2
+                        COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    # Set both the cache entry and the normal variable left by find_package
+    # above, so glad's own find_package(Python) picks up the venv.
+    set(Python_EXECUTABLE "${_glad_py}" CACHE FILEPATH "Python used by glad" FORCE)
+    set(Python_EXECUTABLE "${_glad_py}")
+    unset(_Python_EXECUTABLE CACHE)
+    find_package(Python COMPONENTS Interpreter REQUIRED)
+endif()
+
 FetchContent_MakeAvailable(SDL3 glm glad)
 
 glad_add_library(glad_gl_core_33 STATIC REPRODUCIBLE API gl:core=3.3)

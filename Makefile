@@ -33,8 +33,14 @@ BIN   := $(BUILD_DIR)/screen-ink$(EXE_EXT)
 
 # A build dir made with another generator can't be reused: CMake refuses to switch.
 # Detect that from the cache and start fresh (build/ only holds generated files).
+# $(file <) needs GNU Make 4+; macOS still ships 3.81, so fall back to grep there.
 ifneq ($(wildcard $(CACHE)),)
-  ifeq ($(findstring CMAKE_GENERATOR:INTERNAL=$(GENERATOR),$(file < $(CACHE))),)
+  ifeq ($(firstword $(sort 4.0 $(MAKE_VERSION))),4.0)
+    CACHE_TEXT := $(file < $(CACHE))
+  else
+    CACHE_TEXT := $(shell grep "^CMAKE_GENERATOR:INTERNAL=" $(CACHE))
+  endif
+  ifeq ($(findstring CMAKE_GENERATOR:INTERNAL=$(GENERATOR),$(CACHE_TEXT)),)
     $(info Build dir was made with a different generator; recreating it for $(GENERATOR).)
     $(shell cmake -E rm -rf $(BUILD_DIR))
   endif
@@ -44,7 +50,7 @@ endif
 export CMAKE_BUILD_PARALLEL_LEVEL := $(JOBS)
 
 CONFIGURE := cmake -S . -B $(BUILD_DIR) -G "$(GENERATOR)" \
-             -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) --no-warn-unused-cli
+             -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -Wno-unused-cli
 
 .PHONY: all configure build run test rebuild clean help
 
