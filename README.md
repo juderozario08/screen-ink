@@ -11,7 +11,8 @@ A cross-platform C++20 desktop screen annotation and live zoom utility using Ope
    - The same shortcut plus `Shift` (`Win+Shift+F4`, `Super+Shift+F4`, `Cmd+Shift+F4`; plus `Alt` instead if your shortcut already has `Shift`) shows the toolbar again after `Escape` hid it, or hides it.
    - Set up with `make install`, which asks for the shortcut (Enter keeps the default) and runs the daemon at login.
    - The daemon (`screen-ink --daemon`) is not the app: it loads no windows or GPU state and sleeps in the OS hotkey wait (`RegisterHotKey`, Carbon `RegisterEventHotKey`, X11 `XGrabKey`), so it uses no CPU and a few MB of memory until a hotkey is pressed. It then does what `screen-ink --toggle` (start / quit) or `screen-ink --show-hide` does.
-   - Wayland does not let apps grab global keys: on GNOME, `make install` adds custom shortcuts that run `screen-ink --toggle` and `screen-ink --show-hide`; on other Wayland desktops, bind them yourself.
+   - Wayland does not let apps grab global keys: on Hyprland, Sway and GNOME, `make install` binds the shortcuts in the compositor's config / settings to run `screen-ink --toggle` and `screen-ink --show-hide`; on other Wayland desktops, bind them yourself.
+   - Linux overlays: on Wayland compositors with `wlr-layer-shell` (Hyprland, Sway, river, KDE, ...) each monitor gets an overlay-layer surface, above every window and panel and never tiled. On X11, and on GNOME Wayland through XWayland, they are always-on-top windows. Wayland screen capture (zoom, `P`) uses `grim`.
    - `make uninstall` removes it.
    - The overlay itself grabs no global keys. A tray icon (`SDL_CreateTray`) offers Show / Hide Toolbar, Zoom, Shortcuts, Screenshot, Clear and Quit.
 
@@ -53,6 +54,8 @@ A cross-platform C++20 desktop screen annotation and live zoom utility using Ope
 ├── ARCHITECTURE.md
 ├── SPEC.md
 ├── BUILD.md
+├── protocols/
+│   └── wlr-layer-shell-unstable-v1.xml
 ├── shaders/
 │   ├── quad.vert
 │   ├── quad.frag

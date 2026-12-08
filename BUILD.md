@@ -8,7 +8,7 @@
 - **Git & Network Access:** Required on initial configure for CMake `FetchContent` (`SDL3`, `glm`, `glad`, `stb`)
 - **Python 3:** used by glad's generator. If its `jinja2` package is missing, CMake creates a private venv in `build/` and installs it there.
 - **Platform Libraries:**
-  - **Linux:** Wayland client / `wlr-screencopy` / PipeWire headers & X11 (`Xlib`, `Xext`/`Xshape`, `XShm`) development libraries
+  - **Linux:** `wayland-client` and `wayland-scanner` (Wayland), and X11 (`Xlib`, `Xext`/`Xshape`, `XShm`) development libraries. At run time, Wayland screen capture (zoom, `P`) needs [`grim`](https://sr.ht/~emersion/grim/). Arch: `pacman -S wayland libx11 libxext grim`. Debian/Ubuntu: `apt install libwayland-dev libx11-dev libxext-dev grim`.
   - **Windows:** Win32, Direct3D 11 (`d3d11`), DXGI (`dxgi`), DWM and OpenGL (`opengl32`) import libraries, all included with MinGW-w64
   - **macOS:** Cocoa, CoreGraphics, ScreenCaptureKit, Metal/OpenGL frameworks
 
@@ -32,8 +32,12 @@ make help       # List targets and the current settings
 the source tree), so run it again after `make clean` or moving the repository.
 Where it starts at login: a `HKCU\...\Run` registry value (Windows), a LaunchAgent
 `~/Library/LaunchAgents/dev.screen-ink.daemon.plist` (macOS), or
-`~/.config/autostart/screen-ink-daemon.desktop` (Linux/X11; on GNOME Wayland a
-custom keyboard shortcut instead). Overlays started by the daemon log to
+`~/.config/autostart/screen-ink-daemon.desktop` (Linux/X11). Wayland lets no
+app grab global keys, so there `make install` binds the hotkeys in the desktop's
+own settings instead: Hyprland (`~/.config/hypr/screen_ink.lua`, or
+`screen-ink.conf`, loaded by one line it adds to your main config), Sway
+(`~/.config/sway/screen-ink.conf`) or GNOME (custom keyboard shortcuts).
+`make uninstall` removes them again. Overlays started by the daemon log to
 `screen-ink.log` in the state directory (`%LOCALAPPDATA%\screen-ink`,
 `~/Library/Application Support/screen-ink`, `~/.local/state/screen-ink`).
 

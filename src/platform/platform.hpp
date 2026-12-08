@@ -30,6 +30,23 @@ class IPlatform {
 public:
     virtual ~IPlatform() = default;
 
+    // Called once before SDL's video subsystem starts, e.g. to pick SDL's video
+    // driver (Linux: Wayland layer-shell, or X11 / XWayland).
+    virtual void before_video_init() {}
+    // Adds platform-specific window-creation properties (an SDL_PropertiesID)
+    // before each overlay window is created.
+    virtual void prepare_overlay_properties(std::uint32_t /*sdl_props*/) {}
+    // Tells the platform which monitor (SDL_DisplayID) an overlay window covers,
+    // right after the window is created.
+    virtual void assign_overlay_display(void* /*native_handle*/, std::uint32_t /*display_id*/) {}
+    // False where overlay windows can't be hidden and shown again (Wayland layer
+    // surfaces): the app then "hides" one by presenting a clear, click-through frame.
+    virtual bool can_hide_windows() const { return true; }
+    // True if an overlay may be exactly the size of its monitor. Otherwise it
+    // stays one pixel short, so GPU drivers / compositors don't treat it as a
+    // full-screen window and drop its transparency.
+    virtual bool overlay_may_cover_monitor() const { return presents_from_cpu(); }
+
     virtual void configure_overlay_window(void* native_handle) = 0;
     virtual void set_click_through(void* native_handle, bool enabled) = 0;
     // Gives keyboard focus back to the app/window the user was using, when the

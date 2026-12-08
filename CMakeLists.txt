@@ -192,6 +192,31 @@ else()
             target_include_directories(screen-ink PRIVATE ${WAYLAND_CLIENT_INCLUDE_DIRS})
             target_link_libraries(screen-ink PRIVATE ${WAYLAND_CLIENT_LIBRARIES})
             target_compile_definitions(screen-ink PRIVATE SCREEN_INK_HAS_WAYLAND=1)
+
+            # wlr-layer-shell: always-on-top, per-monitor overlay surfaces on
+            # wlroots-style compositors (Hyprland, Sway, river, KDE, ...).
+            # Its xdg_popup reference resolves to SDL's own xdg-shell code.
+            find_program(WAYLAND_SCANNER wayland-scanner)
+            if(WAYLAND_SCANNER)
+                set(_ls_xml ${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml)
+                set(_ls_dir ${CMAKE_BINARY_DIR}/wayland-protocols)
+                set(_ls_h ${_ls_dir}/wlr-layer-shell-unstable-v1-client-protocol.h)
+                set(_ls_c ${_ls_dir}/wlr-layer-shell-unstable-v1-protocol.c)
+                file(MAKE_DIRECTORY ${_ls_dir})
+                add_custom_command(
+                    OUTPUT ${_ls_h} ${_ls_c}
+                    COMMAND ${WAYLAND_SCANNER} client-header ${_ls_xml} ${_ls_h}
+                    COMMAND ${WAYLAND_SCANNER} private-code ${_ls_xml} ${_ls_c}
+                    DEPENDS ${_ls_xml}
+                    COMMENT "Generating wlr-layer-shell protocol code"
+                )
+                target_sources(screen-ink PRIVATE ${_ls_h} ${_ls_c})
+                target_include_directories(screen-ink PRIVATE ${_ls_dir})
+                target_compile_definitions(screen-ink PRIVATE SCREEN_INK_HAS_LAYER_SHELL=1)
+            else()
+                message(WARNING "wayland-scanner not found: no always-on-top overlay on Wayland "
+                                "(screen-ink will run through XWayland instead)")
+            endif()
         endif()
     endif()
 endif()

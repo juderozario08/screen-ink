@@ -235,6 +235,7 @@ struct Overlay {
     std::uint64_t space = 0;    // which desktop that is (0: unknown / shared)
     std::unordered_map<std::uint64_t, Canvas> other_spaces; // drawings of the other desktops
     bool dirty = true;
+    bool hidden = false;        // "hidden" by a clear frame (see set_overlay_visible)
 
     Overlay() = default;
     Overlay(const Overlay&) = delete;
@@ -276,6 +277,7 @@ public:
         SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 #endif
 
+        platform_->before_video_init();
         SdlGuard sdl(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
         if (!sdl.ok) {
             std::cerr << "[screen-ink] SDL_Init failed: " << SDL_GetError() << "\n";
@@ -346,6 +348,7 @@ private:
         overlays_.clear(); // releases each window's GL objects and context
         tray_.reset();
         tray_icon_.reset();
+        platform_.reset(); // may hold objects of SDL's display connection
     }
 
     static constexpr SDL_WindowFlags kOverlayFlags =
@@ -364,7 +367,7 @@ private:
     // are never promoted, so they can cover the monitor exactly.
     SDL_Rect overlay_rect(const SDL_Rect& display_bounds) const {
         SDL_Rect r = display_bounds;
-        if (!platform_->presents_from_cpu()) {
+        if (!platform_->overlay_may_cover_monitor()) {
             r.h = std::max(1, r.h - 1);
         }
         return r;
@@ -380,6 +383,7 @@ private:
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, r.h);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
                               static_cast<Sint64>(kOverlayFlags));
+        platform_->prepare_overlay_properties(props);
         SDL_Window* win = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (win == nullptr) {
@@ -392,6 +396,7 @@ private:
         o->display = display;
         o->bounds = bounds;
         o->window.reset(win);
+        platform_->assign_overlay_display(win, display);
 
         o->gl = SDL_GL_CreateContext(win); // also makes it current
         if (o->gl == nullptr) {
@@ -548,21 +553,53 @@ private:
 
     // ---- Modes -----------------------------------------------------------------------
 
+    // Hides or shows an overlay window. Where the platform can't hide windows
+    // (Wayland layer surfaces), hiding presents a fully clear frame instead and
+    // lets clicks through; the next render shows the overlay again.
+    void set_overlay_visible(Overlay& o, bool visible) {
+        SDL_Window* w = o.window.get();
+        if (platform_->can_hide_windows()) {
+            if (visible) {
+                SDL_ShowWindow(w);
+            } else {
+                SDL_HideWindow(w);
+            }
+            return;
+        }
+        o.dirty = true;
+        if (visible || o.hidden) {
+            o.hidden = !visible;
+            return;
+        }
+        o.hidden = true;
+        platform_->set_click_through(w, true);
+        if (o.make_current()) {
+            update_viewport(o);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glViewport(0, 0, static_cast<GLsizei>(o.camera.viewport_size.x),
+                       static_cast<GLsizei>(o.camera.viewport_size.y));
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            SDL_GL_SwapWindow(w);
+        }
+    }
+
     void apply_mode_to(Overlay& o) {
         SDL_Window* w = o.window.get();
         switch (state_.mode) {
             case AppMode::HIDDEN:
                 platform_->set_click_through(w, false);
-                SDL_HideWindow(w);
+                set_overlay_visible(o, false);
                 break;
             case AppMode::OVERLAY_DRAW:
             case AppMode::ZOOM_INSPECT:
-                SDL_ShowWindow(w);
+                set_overlay_visible(o, true);
                 platform_->configure_overlay_window(w);
                 platform_->set_click_through(w, false);
                 break;
             case AppMode::PASSTHROUGH:
-                SDL_ShowWindow(w);
+                set_overlay_visible(o, true);
                 platform_->configure_overlay_window(w);
                 platform_->set_click_through(w, true);
                 break;
@@ -613,7 +650,7 @@ private:
             // (a live capture would include this overlay and zoom into itself).
             zoom_ = active_;
             SDL_Window* w = zoom_->window.get();
-            SDL_HideWindow(w);
+            set_overlay_visible(*zoom_, false);
             platform_->select_capture_monitor(w);
             CaptureFrame snapshot;
             if (!platform_->capture_single_frame(snapshot)) {
@@ -740,7 +777,7 @@ private:
             // Capture the desktop without the overlay, then draw the strokes onto it.
             SDL_Window* w = o->window.get();
             platform_->select_capture_monitor(w);
-            SDL_HideWindow(w);
+            set_overlay_visible(*o, false);
             SDL_SyncWindow(w);
             SDL_Delay(60); // let the compositor drop the overlay from the screen
             CaptureFrame frame;
@@ -870,7 +907,7 @@ private:
         }
         bool rendered = false;
         for (auto& o : overlays_) {
-            if (!o->dirty) {
+            if (!o->dirty || o->hidden) {
                 continue;
             }
             if (!o->make_current()) {

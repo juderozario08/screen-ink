@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <iostream>
 #include <spawn.h>
 #include <string>
@@ -182,6 +183,177 @@ bool install_gnome_binding(const Hotkey& hk, const Hotkey& show_hide, std::strin
     return ok;
 }
 
+// ---- Hyprland / Sway: bindings in the compositor's own config ----------------------
+//
+// Both are Wayland compositors without a global-hotkey API for apps, but their
+// configs can bind keys to commands. We write our bindings to a file of our own
+// and add one line to the main config that loads it; --uninstall removes both.
+
+constexpr const char* kConfigMarker = "# screen-ink hotkeys (screen-ink --uninstall removes this)";
+constexpr const char* kLuaMarker = "-- screen-ink hotkeys (screen-ink --uninstall removes this)";
+
+bool file_exists(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0;
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+bool write_file(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << text;
+    return static_cast<bool>(f);
+}
+
+// Single-quoted for /bin/sh.
+std::string sh_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''"; else out += c;
+    }
+    return out + "'";
+}
+
+// Double-quoted Lua string literal.
+std::string lua_quote(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+// Appends `line` (with the marker comment above it) to `config`, unless the
+// marker is already there.
+bool add_include(const std::string& config, const std::string& marker, const std::string& line) {
+    std::string text = read_file(config);
+    if (text.find(marker) != std::string::npos) return true;
+    if (!text.empty() && text.back() != '\n') text += '\n';
+    text += "\n" + marker + "\n" + line + "\n";
+    return write_file(config, text);
+}
+
+// Removes the marker comment and the line after it. True if it was there.
+bool remove_include(const std::string& config, const std::string& marker) {
+    std::string text = read_file(config);
+    std::size_t pos = text.find(marker);
+    if (pos == std::string::npos) return false;
+    std::size_t end = text.find('\n', pos);                       // end of marker line
+    end = (end == std::string::npos) ? text.size() : text.find('\n', end + 1); // end of include line
+    end = (end == std::string::npos) ? text.size() : end + 1;
+    if (pos > 0 && text[pos - 1] == '\n' && pos > 1 && text[pos - 2] == '\n') --pos; // blank line we added
+    text.erase(pos, end - pos);
+    return write_file(config, text);
+}
+
+bool is_hyprland() { return env_set("HYPRLAND_INSTANCE_SIGNATURE"); }
+bool is_sway() { return env_set("SWAYSOCK"); }
+
+std::string hypr_dir() { return config_dir() + "/hypr"; }
+bool hypr_uses_lua() { return file_exists(hypr_dir() + "/hyprland.lua"); }
+
+// "SUPER + SHIFT + F4" (Lua config) or "SUPER SHIFT, F4" (hyprland.conf).
+std::string hypr_mods(const Hotkey& hk, const char* sep) {
+    std::string mods;
+    auto add = [&](const char* m) {
+        if (!mods.empty()) mods += sep;
+        mods += m;
+    };
+    if (hk.mods & MOD_SUPER) add("SUPER");
+    if (hk.mods & MOD_CTRL) add("CTRL");
+    if (hk.mods & MOD_ALT) add("ALT");
+    if (hk.mods & MOD_SHIFT) add("SHIFT");
+    return mods;
+}
+
+bool install_hyprland_binding(const Hotkey& hk, const Hotkey& show_hide, std::string& message) {
+    const std::string exe = sh_quote(executable_path());
+    const std::string toggle = exe + " --toggle";
+    const std::string showhide = exe + " --show-hide";
+    std::string file, config, include, marker, body;
+    if (hypr_uses_lua()) {
+        file = hypr_dir() + "/screen_ink.lua";
+        config = hypr_dir() + "/hyprland.lua";
+        marker = kLuaMarker;
+        include = "require(\"screen_ink\")";
+        auto bind = [](const Hotkey& k, const std::string& cmd) {
+            std::string keys = hypr_mods(k, " + ");
+            keys += (keys.empty() ? "" : " + ") + k.key;
+            return "hl.bind(" + lua_quote(keys) + ", hl.dsp.exec_cmd(" + lua_quote(cmd) + "))\n";
+        };
+        body = std::string(kLuaMarker) + "\n" + bind(hk, toggle) + bind(show_hide, showhide);
+    } else {
+        file = hypr_dir() + "/screen-ink.conf";
+        config = hypr_dir() + "/hyprland.conf";
+        marker = kConfigMarker;
+        include = "source = " + file;
+        auto bind = [](const Hotkey& k, const std::string& cmd) {
+            return "bind = " + hypr_mods(k, " ") + ", " + k.key + ", exec, " + cmd + "\n";
+        };
+        body = std::string(kConfigMarker) + "\n" + bind(hk, toggle) + bind(show_hide, showhide);
+    }
+    make_dirs(hypr_dir());
+    if (!write_file(file, body) || !add_include(config, marker, include)) {
+        message = "could not write the Hyprland config (" + file + ", " + config + ")";
+        return false;
+    }
+    run_command({"hyprctl", "reload"});
+    message = "Hyprland bindings in " + file + " (loaded from " + config + "): " + hypr_mods(hk, "+") + "+" +
+              hk.key + " runs --toggle, " + hypr_mods(show_hide, "+") + "+" + show_hide.key + " runs --show-hide";
+    return true;
+}
+
+bool uninstall_hyprland_binding() {
+    bool removed = remove_include(hypr_dir() + "/hyprland.lua", kLuaMarker);
+    removed = remove_include(hypr_dir() + "/hyprland.conf", kConfigMarker) || removed;
+    removed = (unlink((hypr_dir() + "/screen_ink.lua").c_str()) == 0) || removed;
+    removed = (unlink((hypr_dir() + "/screen-ink.conf").c_str()) == 0) || removed;
+    if (removed && is_hyprland()) run_command({"hyprctl", "reload"});
+    return removed;
+}
+
+std::string sway_config() {
+    const std::string dir = config_dir() + "/sway";
+    return dir + "/config";
+}
+
+bool install_sway_binding(const Hotkey& hk, const Hotkey& show_hide, std::string& message) {
+    auto keys = [](const Hotkey& k) {
+        std::string s;
+        if (k.mods & MOD_SUPER) s += "Mod4+";
+        if (k.mods & MOD_CTRL) s += "Ctrl+";
+        if (k.mods & MOD_ALT) s += "Mod1+";
+        if (k.mods & MOD_SHIFT) s += "Shift+";
+        if (k.key == "SPACE") return s + "space";
+        if (k.key.size() == 1) return s + static_cast<char>(std::tolower(static_cast<unsigned char>(k.key[0])));
+        return s + k.key;
+    };
+    const std::string exe = sh_quote(executable_path());
+    const std::string file = config_dir() + "/sway/screen-ink.conf";
+    const std::string body = std::string(kConfigMarker) + "\nbindsym " + keys(hk) + " exec " + exe + " --toggle\n" +
+                             "bindsym " + keys(show_hide) + " exec " + exe + " --show-hide\n";
+    if (!file_exists(sway_config()) || !write_file(file, body) ||
+        !add_include(sway_config(), kConfigMarker, "include " + file)) {
+        message = "could not write the Sway config (" + file + ", " + sway_config() + ")";
+        return false;
+    }
+    run_command({"swaymsg", "reload"});
+    message = "Sway bindings in " + file + ": " + keys(hk) + " runs --toggle, " + keys(show_hide) +
+              " runs --show-hide";
+    return true;
+}
+
+bool uninstall_sway_binding() {
+    bool removed = remove_include(sway_config(), kConfigMarker);
+    removed = (unlink((config_dir() + "/sway/screen-ink.conf").c_str()) == 0) || removed;
+    if (removed && is_sway()) run_command({"swaymsg", "reload"});
+    return removed;
+}
+
 #ifdef SCREEN_INK_HAS_X11
 bool g_grab_failed = false;
 int grab_error_handler(Display*, XErrorEvent* ev) {
@@ -312,10 +484,17 @@ bool install_autostart(const Hotkey& hotkey, const std::string& hotkey_text, con
                        bool& needs_start, std::string& message) {
     needs_start = false;
     if (is_wayland()) {
+        if (is_hyprland()) {
+            return install_hyprland_binding(hotkey, show_hide_hotkey, message);
+        }
+        if (is_sway()) {
+            return install_sway_binding(hotkey, show_hide_hotkey, message);
+        }
         if (gnome_available()) {
             return install_gnome_binding(hotkey, show_hide_hotkey, message);
         }
-        message = "Wayland does not let applications grab global hotkeys, and this is not GNOME. "
+        message = "Wayland does not let applications grab global hotkeys, and this desktop is not "
+                  "Hyprland, Sway or GNOME. "
                   "Add a custom shortcut for " + hotkey_text + " in your desktop's keyboard "
                   "settings that runs:\n    \"" + executable_path() + "\" --toggle\n"
                   "and one that shows / hides the toolbar:\n    \"" + executable_path() + "\" --show-hide";
@@ -344,6 +523,14 @@ bool uninstall_autostart(std::string& message) {
     message.clear();
     if (unlink(autostart_path().c_str()) == 0) {
         message = "removed autostart entry " + autostart_path();
+    }
+    if (uninstall_hyprland_binding()) {
+        if (!message.empty()) message += "; ";
+        message += "removed the Hyprland bindings";
+    }
+    if (uninstall_sway_binding()) {
+        if (!message.empty()) message += "; ";
+        message += "removed the Sway bindings";
     }
     std::string bindings;
     if (run_command({"gsettings", "get", kGnomeSchema, "custom-keybindings"}, &bindings) == 0 &&
